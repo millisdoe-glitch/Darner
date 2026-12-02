@@ -4381,13 +4381,26 @@ impl State {
                 // And the textures made small for want of room get their
                 // levels, a part each pass (their copies are made at the
                 // next pass; the queue asks for room every 32 MiB).
-                crate::resource::grow_small(GROW_PER_PASS);
+                // On <= 6.5 GiB cards, avoid regrowing small copies when VRAM
+                // usage already sits above 84% so we do not thrash between
+                // small copies and idle eviction.
+                let low_vram_tight = memory.is_some_and(|[b, u, ..]| {
+                    b > 0 && b <= (6u64 << 30) + (512u64 << 20) && u >= b / 100 * 84
+                });
+                if !low_vram_tight {
+                    crate::resource::grow_small(GROW_PER_PASS);
+                }
             } else if let Some(free) = crate::pool::texture_room().checked_sub(GROW_KEEP_FREE).filter(|&f| f > 0) {
-                // No room on the card, but blocks of the texture pool that
-                // are already the card's stand partly free (run lt6: 1.5 GB
-                // of 4.5 GB, for minutes): copies grown there take no more
-                // of it, and the small ones they replace go back there.
-                crate::resource::grow_small(free.min(GROW_PER_PASS));
+                let low_vram_tight = memory.is_some_and(|[b, u, ..]| {
+                    b > 0 && b <= (6u64 << 30) + (512u64 << 20) && u >= b / 100 * 84
+                });
+                if !low_vram_tight {
+                    // No room on the card, but blocks of the texture pool that
+                    // are already the card's stand partly free (run lt6: 1.5 GB
+                    // of 4.5 GB, for minutes): copies grown there take no more
+                    // of it, and the small ones they replace go back there.
+                    crate::resource::grow_small(free.min(GROW_PER_PASS));
+                }
             }
             // Slots whose texture's memory the runtime mapped, unmapped or
             // wrote since the last pass are due again.

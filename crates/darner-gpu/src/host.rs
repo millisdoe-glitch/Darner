@@ -192,6 +192,7 @@ pub(crate) fn vram_keep(budget: u64, used: u64) -> (u64, u64) {
 /// under 5 % over it, those idle 1.5 s above that. (At a line of 90 %: 88,
 /// 85 and 95 %, as [`vram_keep`] was.)
 pub(crate) fn vram_keep_below(budget: u64, used: u64, line: u64) -> (u64, u64) {
+    const LOW_VRAM_BUDGET: u64 = (6 << 30) + (512 << 20);
     const KEPT_MS: u64 = 600_000;
     const IDLE_MS: u64 = 5_000;
     const SHORT_MS: u64 = 1_500;
@@ -199,13 +200,18 @@ pub(crate) fn vram_keep_below(budget: u64, used: u64, line: u64) -> (u64, u64) {
         return (IDLE_MS, u64::MAX);
     }
     let step = budget / 100;
-    let aim = line.saturating_sub(5 * step);
-    if used < line.saturating_sub(2 * step) {
-        (KEPT_MS, u64::MAX)
-    } else if used < line + 5 * step {
-        (IDLE_MS, used.saturating_sub(aim))
+    let (start_pct, aim_pct, idle_ms, short_ms, short_at) = if budget <= LOW_VRAM_BUDGET {
+        (8, 12, 3_000, 1_000, line)
     } else {
-        (SHORT_MS, used.saturating_sub(aim))
+        (2, 5, IDLE_MS, SHORT_MS, line.saturating_add(5 * step))
+    };
+    let aim = line.saturating_sub(aim_pct * step);
+    if used < line.saturating_sub(start_pct * step) {
+        (KEPT_MS, u64::MAX)
+    } else if used < short_at {
+        (idle_ms, used.saturating_sub(aim))
+    } else {
+        (short_ms, used.saturating_sub(aim))
     }
 }
 
@@ -22612,6 +22618,13 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
         assert_eq!(vram_keep_below(100 * gib, 90 * gib, 93 * gib).0, 600_000);
         assert_eq!(vram_keep_below(100 * gib, 92 * gib, 93 * gib), (5_000, 4 * gib));
         assert_eq!(vram_keep_below(100 * gib, 99 * gib, 93 * gib), (1_500, 11 * gib));
+        // On a 6 GiB card: eviction starts 8 % below `line` (down to `line - 12 %`),
+        // with shorter idle (3 s) and high-pressure (1 s at >= `line`) timers.
+        assert_eq!(vram_keep(6 * gib, 6 * gib * 81 / 100).0, 600_000);
+        let (ms6, bytes6) = vram_keep(6 * gib, 6 * gib * 85 / 100);
+        assert_eq!(ms6, 3_000);
+        assert_eq!(bytes6, 6 * gib * 85 / 100 - (6 * gib / 100 * 90 - 12 * (6 * gib / 100)));
+        assert_eq!(vram_keep(6 * gib, 6 * gib * 90 / 100).0, 1_000);
     }
 
     #[test]

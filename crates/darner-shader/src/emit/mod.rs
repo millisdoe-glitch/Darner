@@ -694,6 +694,64 @@ mod mesh_link;
 pub use mesh_link::{link_mesh, link_pixel, mesh_link_enabled, mesh_requires_link};
 mod water_tile_append;
 
+fn fallback_target_comp(dxgi_format: u32) -> u8 {
+    match dxgi_format {
+        // Signed integer DXGI formats -> DXIL i32 component (comp = 4)
+        4 | 8 | 14 | 18 | 32 | 38 | 43 | 52 | 59 | 64 => 4,
+        // Unsigned integer DXGI formats -> DXIL u32 component (comp = 5)
+        3 | 7 | 12 | 17 | 25 | 30 | 36 | 42 | 50 | 57 | 62 => 5,
+        // Float / UNORM / SNORM / sRGB formats -> DXIL f32 component (comp = 9)
+        _ => 9,
+    }
+}
+
+/// Generates a minimal SM 6.6 pixel shader with empty inputs and one `SV_Target`
+/// output for each non-`UNKNOWN` RT format (`rt_formats[slot] != 0`), writing
+/// neutral grey `(0.18, 0.18, 0.18, 1.0)` to float targets and zeros to integer targets.
+pub fn fallback_pixel(rt_formats: &[u32]) -> HostShader {
+    let mut s = shader::Shader::new(true);
+    let b = s.entry;
+    for (slot, &fmt) in rt_formats.iter().enumerate().take(8) {
+        if fmt == 0 {
+            continue;
+        }
+        let comp = fallback_target_comp(fmt);
+        let output_id = s.outputs.len() as u32;
+        s.outputs.push(container::SigElement {
+            name: "SV_Target".into(),
+            index: slot as u32,
+            kind: 16,
+            comp,
+            interp: 0,
+            row: Some(slot as u32),
+            col: 0,
+            cols: 4,
+            usage: 15,
+            half: false,
+        });
+        let is_float = comp == 9;
+        let op = if is_float { "storeOutput.f32" } else { "storeOutput.i32" };
+        for (col, val) in [0.18f32, 0.18, 0.18, 1.0].into_iter().enumerate() {
+            let v = if is_float { s.m.f32(val.to_bits()) } else { s.m.i32(0) };
+            let args = [s.m.i32(output_id), s.m.i32(0), s.m.i8(col as u8), v];
+            s.op(b, op, bitcode::Attr::NoUnwind, s.t.void, 5, &args);
+        }
+    }
+    s.m.terminate(b, bitcode::Term::Ret);
+    HostShader {
+        stage: HwStage::Ps,
+        dxil: s.finish(),
+        user_data: Vec::new(),
+        samplers: Vec::new(),
+        static_samplers: Vec::new(),
+        root_cbvs: Vec::new(),
+        root_srvs: Vec::new(),
+        root_uavs: Vec::new(),
+        root_indexed_views: Vec::new(),
+        ray_queries: Default::default(),
+    }
+}
+
 fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
     let c = Container::parse(container)?;
     let dxil = c
@@ -3239,6 +3297,36 @@ mod tests {
         let ours = c[4..20].to_vec();
         v.validate(&mut c).unwrap();
         assert_eq!(c[4..20], ours[..], "our hash differs from the validator's");
+    }
+
+    #[test]
+    fn fallback_pixel_builds_valid_dxil_and_matches_rt_slots() {
+        let depth_only = super::fallback_pixel(&[]);
+        assert!(Container::parse(&depth_only.dxil).is_ok());
+
+        // DXGI_FORMAT_R8G8B8A8_UNORM (28), UNKNOWN (0), R32_UINT (42), R32_SINT (43)
+        let mut mixed = super::fallback_pixel(&[28, 0, 42, 43]);
+        assert!(mixed.user_data.is_empty());
+        assert!(mixed.samplers.is_empty());
+        let parsed = Container::parse(&mixed.dxil).unwrap();
+        let osg1 = parsed.part(FourCC::OSG1).expect("fallback pixel OSG1");
+        let sig = super::signature(osg1.data).unwrap();
+        assert_eq!(
+            sig.iter().map(|e| (e.index, e.comp, e.row)).collect::<Vec<_>>(),
+            vec![(0, 9, Some(0)), (2, 5, Some(2)), (3, 4, Some(3))]
+        );
+
+        #[cfg(windows)]
+        if let Ok(mut v) = super::validator::Validator::load(super::validator::Validator::default_path().as_deref()) {
+            v.validate(&mut depth_only.dxil.clone()).unwrap();
+            v.validate(&mut mixed.dxil).unwrap();
+        }
+        #[cfg(windows)]
+        if let Ok(host) = super::host::Host::new(false) {
+            let single = super::fallback_pixel(&[28]);
+            let vs = super::host::stub_vs(&single).unwrap();
+            host.pipeline(&vs, &single).unwrap();
+        }
     }
 
     /// A pixel program of `words` with no user data.

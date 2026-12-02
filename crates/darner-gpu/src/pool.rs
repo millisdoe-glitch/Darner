@@ -138,15 +138,32 @@ fn reclaim_outside_lock<B: Clone>(pool: &Mutex<Pool<B>>, tick: u64, limit: usize
 /// pool grew in the last [`trim_ms`] (a load burst finds them), one after
 /// that (the next burst's first block is there, made on no one's time), and
 /// what the pressure rules say ([`host_spares`]) when that is fewer.
+const LOW_VRAM_BUDGET: u64 = (6 << 30) + (512 << 20);
+
+fn trim_default(small_ram: bool, vram_budget: Option<u64>) -> bool {
+    small_ram || vram_budget.is_some_and(|b| b > 0 && b <= LOW_VRAM_BUDGET)
+}
+
 pub(crate) fn trim_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let on = crate::switch::on("DARNER_POOL_TRIM");
+        let requested = std::env::var("DARNER_POOL_TRIM").ok();
+        let on = match requested.as_deref().map(str::trim) {
+            None | Some("") | Some("auto") => {
+                let budget = match CARD_BUDGET.load(Ordering::Relaxed) {
+                    0 => crate::host::host().and_then(|h| h.video_memory()).map(|[b, ..]| b),
+                    b => Some(b),
+                };
+                trim_default(crate::residency::small_host_ram(), budget)
+            }
+            Some(v) => v != "0",
+        };
         if on {
+            let mem = crate::host::host().and_then(|h| h.video_memory());
             tracing::info!(
                 block_mb = TRIM_BLOCK >> 20,
                 idle_ms = trim_ms(),
-                card_target_mb = card_target() >> 20,
+                card_target_mb = card_target_for(mem) >> 20,
                 "pools give memory back: staging and buffer blocks of 16 MiB, their empty ones kept only while they grew lately, no \
                  empty texture block over the card's target (DARNER_POOL_TRIM=1)"
             );
@@ -173,17 +190,31 @@ fn trim_ms() -> u64 {
 }
 
 /// The card's memory above which no empty texture block is kept
-/// (`DARNER_POOL_TRIM_CARD_MB`, else 10,000 MB).
-fn card_target() -> u64 {
-    static BYTES: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *BYTES.get_or_init(|| {
-        std::env::var("DARNER_POOL_TRIM_CARD_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(10_000) << 20
-    })
+/// (`DARNER_POOL_TRIM_CARD_MB`, else 82% of the card's budget capped at 10,000 MB).
+fn card_target_for(memory: Option<[u64; 4]>) -> u64 {
+    static GIVEN: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    if let Some(bytes) = *GIVEN.get_or_init(|| {
+        std::env::var("DARNER_POOL_TRIM_CARD_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map(|mb| mb << 20)
+    }) {
+        return bytes;
+    }
+    let budget = memory
+        .map(|[budget, ..]| budget)
+        .filter(|&b| b > 0)
+        .unwrap_or_else(|| CARD_BUDGET.load(Ordering::Relaxed));
+    if budget > 0 {
+        (budget / 100 * 82).min(10_000 << 20)
+    } else {
+        10_000 << 20
+    }
 }
 
-/// Whether the process uses more of the card's own memory than [`card_target`].
+/// Whether the process uses more of the card's own memory than [`card_target_for`].
 fn card_over_target(memory: Option<[u64; 4]>) -> bool {
-    memory.is_some_and(|[_, used, ..]| used > card_target())
+    memory.is_some_and(|[_, used, ..]| used > card_target_for(memory))
 }
 
 /// The empty blocks `pool` keeps now of the `limit` the rules give
@@ -1016,6 +1047,7 @@ static CARD_BUDGET: AtomicU64 = AtomicU64::new(0);
 /// It was 9600 MB whatever the card: a 16 GB card with a 14.6 GB budget
 /// stopped taking textures at 9.6 GB and parked the rest in the PC's memory
 /// until that ran out (discussion #4986, 2026-12-01).
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn park_target_of(budget: u64, limit_mb: Option<u64>, given_mb: Option<u64>) -> u64 {
     park_target_with(budget, limit_mb, given_mb, 90)
 }
@@ -1043,11 +1075,22 @@ pub(crate) fn park_target_with(budget: u64, limit_mb: Option<u64>, given_mb: Opt
     .max(1024 << 20)
 }
 
+/// Returns the texture-park budget share (`<= 90`), defaulting to 72% on
+/// `<= 6.5 GiB` VRAM budgets when no explicit park reserve or percent was given
+/// so initial texture placement leaves room for late render targets and copies.
+fn park_percent_for_budget(budget: u64, explicit_percent: Option<u64>, explicit_less: bool) -> u64 {
+    match explicit_percent {
+        Some(p) => p,
+        None if !explicit_less && budget > 0 && budget <= LOW_VRAM_BUDGET => 72,
+        None => 90,
+    }
+}
+
 /// The card's use (DXGI's figure) over which no texture block is made on it
 /// with [`park_on`] ([`park_target_of`]; `DARNER_TEX_PARK_CARD_MB` sets it).
 pub(crate) fn park_card_target() -> u64 {
-    static SET: std::sync::OnceLock<(Option<u64>, Option<u64>, u64)> = std::sync::OnceLock::new();
-    let &(limit, given, percent) = SET.get_or_init(|| {
+    static SET: std::sync::OnceLock<(Option<u64>, Option<u64>, Option<u64>, bool)> = std::sync::OnceLock::new();
+    let &(limit, given, percent_env, less_env) = SET.get_or_init(|| {
         let mb = |name: &str| std::env::var(name).ok().and_then(|v| v.trim().parse::<u64>().ok()).filter(|mb| *mb > 0);
         // `DARNER_TEX_PARK_PERCENT`: the park's own share, under the queue's
         // (`DARNER_TEXTURE_ROOM_PERCENT`). Textures are placed while the world loads, before
@@ -1056,15 +1099,18 @@ pub(crate) fn park_card_target() -> u64 {
         // with frame generation on from the start the launcher sets it lower, so that the
         // card is not past its budget once they have (frame generation then answered "out
         // of VRAM" and showed no frame).
-        let percent = mb("DARNER_TEX_PARK_PERCENT").or_else(|| mb("DARNER_TEXTURE_ROOM_PERCENT")).unwrap_or(90);
-        PARK_LESS.store(mb("DARNER_TEX_PARK_LESS_MB").unwrap_or(0) << 20, Ordering::Relaxed);
-        (mb("DARNER_VRAM_BUDGET_MB"), mb("DARNER_TEX_PARK_CARD_MB"), percent)
+        let percent_env = mb("DARNER_TEX_PARK_PERCENT").or_else(|| mb("DARNER_TEXTURE_ROOM_PERCENT"));
+        let less_mb = mb("DARNER_TEX_PARK_LESS_MB");
+        PARK_LESS.store(less_mb.unwrap_or(0) << 20, Ordering::Relaxed);
+        (mb("DARNER_VRAM_BUDGET_MB"), mb("DARNER_TEX_PARK_CARD_MB"), percent_env, less_mb.is_some())
     });
     // `DARNER_TEX_PARK_LESS_MB`: what comes onto the card after the textures placed while
     // the world loads, taken off as megabytes. It is the same on every card (render targets,
     // copies of title buffers and frame generation came to 2.3 GB at 1440p), so a share of
     // the budget left a 12 GB card too little and a 16 GB card more than it needed.
-    park_target_less_kept(park_target_with(CARD_BUDGET.load(Ordering::Relaxed), limit, given, percent), PARK_LESS.load(Ordering::Relaxed))
+    let budget = CARD_BUDGET.load(Ordering::Relaxed);
+    let percent = park_percent_for_budget(budget, percent_env, less_env);
+    park_target_less_kept(park_target_with(budget, limit, given, percent), PARK_LESS.load(Ordering::Relaxed))
 }
 
 /// `DARNER_TEX_PARK_LESS_MB`, in bytes ([`park_card_target`]).
@@ -1688,11 +1734,21 @@ impl StagingGrowth {
         &mut self,
         bytes: u64,
         now: u64,
+        make: impl FnMut(u64) -> windows::core::Result<T>,
+    ) -> Result<(T, u64), (u64, windows::core::Error)> {
+        self.make_for(bytes, now, trim_on(), make)
+    }
+
+    fn make_for<T>(
+        &mut self,
+        bytes: u64,
+        now: u64,
+        trim: bool,
         mut make: impl FnMut(u64) -> windows::core::Result<T>,
     ) -> Result<(T, u64), (u64, windows::core::Error)> {
         let minimum = bytes.next_multiple_of(64 << 10);
         // ([`trim_on`]: blocks of 16 MiB, or what the piece needs up to [`BLOCK`].)
-        let full = if trim_on() { host_block().max(minimum.next_power_of_two()).min(BLOCK) } else { BLOCK };
+        let full = if trim { TRIM_BLOCK.max(minimum.next_power_of_two()).min(BLOCK) } else { BLOCK };
         let mut size = if now >= self.retry_full_at {
             full
         } else if self.preferred >= minimum {
@@ -2624,6 +2680,11 @@ mod tests {
         assert_eq!(park_target_with(10_800 * MB, None, None, 80), 10_800 * MB / 100 * 80);
         assert_eq!(park_target_with(10_800 * MB, None, None, 100), 10_800 * MB / 100 * 90);
         assert_eq!(park_target_with(10_800 * MB, Some(8192), None, 80), (8192 * 80 / 100) * MB);
+        // <= 6.5 GiB VRAM leaves late render target/copy headroom automatically unless overridden.
+        assert_eq!(park_percent_for_budget(5_226 * MB, None, false), 72);
+        assert_eq!(park_percent_for_budget(5_226 * MB, Some(80), false), 80);
+        assert_eq!(park_percent_for_budget(5_226 * MB, None, true), 90);
+        assert_eq!(park_percent_for_budget(10_800 * MB, None, false), 90);
     }
 
     #[test]
@@ -3232,9 +3293,17 @@ mod tests {
 
     #[test]
     fn the_card_over_its_target_keeps_no_empty_texture_block() {
+        let target12 = card_target_for(Some([12 << 30, 0, 0, 0]));
         assert!(!card_over_target(None));
-        assert!(!card_over_target(Some([12 << 30, card_target(), 0, 0])));
-        assert!(card_over_target(Some([12 << 30, card_target() + 1, 0, 0])));
+        assert!(!card_over_target(Some([12 << 30, target12, 0, 0])));
+        assert!(card_over_target(Some([12 << 30, target12 + 1, 0, 0])));
+        let target6 = card_target_for(Some([6 << 30, 0, 0, 0]));
+        assert!(target6 < (6 << 30));
+        assert!(!card_over_target(Some([6 << 30, target6, 0, 0])));
+        assert!(card_over_target(Some([6 << 30, target6 + 1, 0, 0])));
+        assert!(trim_default(true, Some(12 << 30)));
+        assert!(trim_default(false, Some(6 << 30)));
+        assert!(!trim_default(false, Some(12 << 30)));
     }
 
     #[test]
@@ -3258,7 +3327,7 @@ mod tests {
         let mut pool = Pool::new(0);
         let mut growth = StagingGrowth { preferred: BLOCK, retry_full_at: 0 };
         let (first, size, _) = pool.take_sized(8 * mib, 512, 0, Ripe::ALL, || {
-            growth.make(8 * mib, 0, |size| {
+            growth.make_for(8 * mib, 0, false, |size| {
                 attempts.push(size);
                 if size > 16 * mib { Err(E_OUTOFMEMORY.into()) } else { Ok(size) }
             }).ok()
@@ -3276,8 +3345,8 @@ mod tests {
         pool.reclaim(REST, 0, true);
         assert_eq!(pool.blocks(), 0);
         assert_eq!(pool.free_bytes, 0);
-        assert_eq!(growth.make(8 * mib, 100, Ok).unwrap().1, 16 * mib);
-        assert_eq!(growth.make(8 * mib, 500, Ok).unwrap().1, BLOCK);
+        assert_eq!(growth.make_for(8 * mib, 100, false, Ok).unwrap().1, 16 * mib);
+        assert_eq!(growth.make_for(8 * mib, 500, false, Ok).unwrap().1, BLOCK);
     }
 
     #[test]
@@ -3287,7 +3356,7 @@ mod tests {
         let mib = 1 << 20;
         let mut attempts = Vec::new();
         let mut growth = StagingGrowth { preferred: BLOCK, retry_full_at: 0 };
-        let (size, error) = growth.make::<()>(17 * mib, 0, |size| {
+        let (size, error) = growth.make_for::<()>(17 * mib, 0, false, |size| {
             attempts.push(size);
             Err(E_OUTOFMEMORY.into())
         }).unwrap_err();
@@ -3295,7 +3364,7 @@ mod tests {
         assert_eq!(attempts, [64 * mib, 32 * mib, 17 * mib]);
 
         attempts.clear();
-        let (size, error) = growth.make::<()>(mib, 0, |size| {
+        let (size, error) = growth.make_for::<()>(mib, 0, false, |size| {
             attempts.push(size);
             Err(E_INVALIDARG.into())
         }).unwrap_err();

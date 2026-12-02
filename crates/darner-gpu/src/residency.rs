@@ -307,6 +307,22 @@ fn next_pressure(was: bool, physical: u64, commit: u64) -> bool {
     }
 }
 
+/// Host pressure policy scaled for 16 GB RAM hosts backed by fast NVMe paging.
+/// When substantial commit headroom (`>= 8 GiB`) remains, tolerate physical RAM
+/// dipping down to 1.5 GiB (recovering at 2.5 GiB) so standby caches do not trigger
+/// constant prefetch stalls.
+fn next_pressure_for(was: bool, physical: u64, commit: u64, small_ram: bool) -> bool {
+    if small_ram && commit >= 8 * GIB {
+        if was {
+            physical < 2560 * MIB || commit < 6 * GIB
+        } else {
+            physical <= 1536 * MIB || commit <= 4 * GIB
+        }
+    } else {
+        next_pressure(was, physical, commit)
+    }
+}
+
 /// [`next_pressure`]'s commit half alone, with the same lines.
 fn next_commit_pressure(was: bool, commit: u64) -> bool {
     if was { commit < 6 * GIB } else { commit <= 4 * GIB }
@@ -354,7 +370,7 @@ pub(crate) fn refresh() {
         );
     }
     let was = pressured();
-    let pressure = next_pressure(was, physical, commit);
+    let pressure = next_pressure_for(was, physical, commit, small_host_ram());
     if pressure != was {
         PRESSURED.store(pressure, Ordering::Relaxed);
         if pressure {
@@ -931,6 +947,16 @@ mod tests {
         assert!(small_budget(7224 * MIB));
         assert!(!small_budget(16 * GIB));
         assert!(!small_budget(0), "no answer is not a small budget");
+    }
+
+    #[test]
+    fn small_ram_with_nvme_commit_headroom_relaxes_physical_pressure() {
+        assert!(!next_pressure_for(false, 2 * GIB, 10 * GIB, true));
+        assert!(next_pressure_for(false, 1536 * MIB, 10 * GIB, true));
+        assert!(next_pressure_for(true, 2 * GIB, 10 * GIB, true));
+        assert!(!next_pressure_for(true, 2560 * MIB, 10 * GIB, true));
+        // If commit headroom shrinks below 8 GiB, keep the stricter physical floor.
+        assert!(next_pressure_for(false, 3 * GIB, 7 * GIB, true));
     }
 
     #[test]

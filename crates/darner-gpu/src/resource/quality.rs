@@ -100,14 +100,37 @@ impl Quality {
     }
 }
 
+/// Local VRAM budget threshold (6.5 GiB) at or below which texture quality
+/// defaults to `Medium` when `DARNER_TEXTURE_QUALITY` is unset or `auto`.
+const LOW_VRAM_BUDGET: u64 = (6 << 30) + (512 << 20);
+
+/// Selects the effective texture quality from an explicit setting and the
+/// adapter's local VRAM budget.
+fn mode_for(value: Option<&str>, vram_budget: Option<u64>, small_ram: bool) -> (Quality, bool) {
+    match value.map(str::trim).filter(|v| !v.is_empty()) {
+        Some(v) if !v.eq_ignore_ascii_case("auto") => (Quality::parse(Some(v)), false),
+        _ if vram_budget.is_some_and(|b| b > 0 && b <= LOW_VRAM_BUDGET) => {
+            (if small_ram { Quality::Half } else { Quality::Medium }, true)
+        }
+        _ => (Quality::Full, false),
+    }
+}
+
 /// The run's setting (read once).
 pub(crate) fn mode() -> Quality {
     static MODE: std::sync::OnceLock<Quality> = std::sync::OnceLock::new();
     *MODE.get_or_init(|| {
-        let q = Quality::parse(std::env::var("DARNER_TEXTURE_QUALITY").ok().as_deref());
+        let budget = crate::host::host().and_then(|h| h.video_memory()).map(|[b, ..]| b);
+        let (q, auto) = mode_for(
+            std::env::var("DARNER_TEXTURE_QUALITY").ok().as_deref(),
+            budget,
+            crate::residency::small_host_ram(),
+        );
         if q != Quality::Full {
             tracing::info!(
                 quality = q.name(),
+                auto,
+                vram_budget_mb = budget.map_or(0, |b| b >> 20),
                 "texture quality: large textures' host copies are made without their top level(s) (DARNER_TEXTURE_QUALITY)"
             );
         }
@@ -614,6 +637,17 @@ mod tests {
         assert_eq!(saved(&desc, 3, 2), 0, "a copy begun later saves nothing more");
         // Against a copy begun at 1 by its views, only the second level.
         assert_eq!(saved(&desc, 1, 2), footprint(&desc.levels_from(1)).unwrap().size - kept);
+    }
+
+    #[test]
+    fn auto_picks_low_vram_tier_without_blocking_explicit_override() {
+        const MB: u64 = 1 << 20;
+        assert_eq!(mode_for(None, Some(5_061 * MB), true), (Quality::Half, true));
+        assert_eq!(mode_for(Some("auto"), Some(5_061 * MB), true), (Quality::Half, true));
+        assert_eq!(mode_for(None, Some(5_061 * MB), false), (Quality::Medium, true));
+        assert_eq!(mode_for(None, Some(8_192 * MB), true), (Quality::Full, false));
+        assert_eq!(mode_for(Some("medium"), Some(5_061 * MB), true), (Quality::Medium, false));
+        assert_eq!(mode_for(Some("full"), Some(5_061 * MB), true), (Quality::Full, false));
     }
 
     #[test]

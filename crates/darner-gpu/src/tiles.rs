@@ -86,9 +86,15 @@ pub(crate) fn wanted() -> bool {
         let wanted = match requested.as_deref() {
             Some("0") => false,
             Some("1") => true,
-            Some("auto") | None => host
-                .video_memory()
-                .is_some_and(|[budget, ..]| budget <= (8u64 << 30)),
+            Some("auto") | None => {
+                // On 6 GiB cards `Quality::Medium` drops 1-2 top mips across all
+                // large 2D textures instead of tiling only partially mapped ones;
+                // levels-on-demand disables `quality`, so yield to it when active.
+                crate::resource::quality::mode() == crate::resource::quality::Quality::Full
+                    && host
+                        .video_memory()
+                        .is_some_and(|[budget, ..]| budget <= (8u64 << 30))
+            }
             Some(_) => false,
         };
         if !wanted {

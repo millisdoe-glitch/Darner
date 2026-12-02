@@ -1117,6 +1117,14 @@ fn card_copy_line(budget: u64, share: u64, queue_line: u64) -> u64 {
     (budget / 100 * share).min(queue_line)
 }
 
+/// Maximum share of `budget` up to which buffer copies with two sides may be
+/// placed on the card: 88% on `<= 6.5 GiB` budgets (preserving headroom for
+/// render targets and Streamline), 97% otherwise.
+fn copy_share_for_budget(budget: u64) -> u64 {
+    const LOW_VRAM_BUDGET: u64 = (6 << 30) + (512 << 20);
+    if budget > 0 && budget <= LOW_VRAM_BUDGET { 88 } else { 97 }
+}
+
 /// [`card_copy_line`] for copies of title buffers with two sides, now.
 pub(crate) fn copy_line(budget: u64) -> u64 {
     // Not held to the texture queue's line any more (it was, for #3597): with that line at
@@ -1126,7 +1134,11 @@ pub(crate) fn copy_line(budget: u64) -> u64 {
     // where it was 4, 5 fps for 20 (logs darner-play-20261202-000504 and -20261201-235303).
     // A copy on the card is worth more than the same bytes of textures, which the park keeps
     // whole in the PC's memory: the textures give way instead (`pool::park_card_target`).
-    if card_room_kept_on() { budget / 100 * 97 } else { card_copy_line(budget, 80, crate::resource::room_line(budget)) }
+    if card_room_kept_on() {
+        budget / 100 * copy_share_for_budget(budget)
+    } else {
+        card_copy_line(budget, 80, crate::resource::room_line(budget))
+    }
 }
 
 /// The copies in the card's memory.
@@ -1588,17 +1600,21 @@ fn window_card_for(size: u64) -> Option<CardSide> {
 fn window_mapped_most() -> u64 {
     static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *MOST.get_or_init(|| {
-        let big_card = host()
-            .and_then(|host| host.video_memory())
-            .is_some_and(|[budget, ..]| budget >= WINDOW_MAPPED_BIG_CARD);
-        let unset = window_mapped_default(
+        let budget = host().and_then(|host| host.video_memory()).map(|[budget, ..]| budget);
+        let unset = window_mapped_default_for(
             crate::residency::shared_is_small(),
             crate::residency::small_host_ram(),
-            big_card,
+            budget,
         );
         std::env::var("DARNER_WINDOWS_BAR_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(unset) << 20
     })
 }
+
+/// The card's own budget up to which mapped windows in card memory are capped
+/// tightly (6.5 GiB): a 6 GB card with 16 GB RAM otherwise fills up to 80% of
+/// VRAM with mapped windows before late render targets, twins, and textures arrive.
+const WINDOW_MAPPED_SMALL_CARD: u64 = (6 << 30) + (512 << 20);
+const WINDOW_MAPPED_SMALL_CARD_MB: u64 = 128;
 
 /// The card's own budget from which a host that is neither of the small ones
 /// puts windows in card memory the CPU maps by itself: 16 GB cards (an RTX
@@ -1630,9 +1646,21 @@ fn window_mapped_default(shared_small: bool, small_ram: bool, big_card: bool) ->
     }
 }
 
+/// [`window_mapped_default`] bounded on `<= 6.5 GiB` VRAM cards so small local
+/// budgets reserve room for render targets, twins, and textures.
+fn window_mapped_default_for(shared_small: bool, small_ram: bool, vram_budget: Option<u64>) -> u64 {
+    let big_card = vram_budget.is_some_and(|b| b >= WINDOW_MAPPED_BIG_CARD);
+    let base = window_mapped_default(shared_small, small_ram, big_card);
+    if vram_budget.is_some_and(|b| b > 0 && b <= WINDOW_MAPPED_SMALL_CARD) {
+        base.min(WINDOW_MAPPED_SMALL_CARD_MB)
+    } else {
+        base
+    }
+}
+
 #[cfg(test)]
 mod window_mapped_default_tests {
-    use super::window_mapped_default;
+    use super::{WINDOW_MAPPED_SMALL_CARD_MB, window_mapped_default, window_mapped_default_for};
 
     #[test]
     fn big_cards_get_windows_in_card_memory_small_hosts_as_before() {
@@ -1645,6 +1673,14 @@ mod window_mapped_default_tests {
         // A bigger host: only with a big card.
         assert_eq!(window_mapped_default(false, false, true), 4096);
         assert_eq!(window_mapped_default(false, false, false), 0);
+
+        const MB: u64 = 1 << 20;
+        assert_eq!(
+            window_mapped_default_for(true, true, Some(5_061 * MB)),
+            WINDOW_MAPPED_SMALL_CARD_MB
+        );
+        assert_eq!(window_mapped_default_for(true, true, Some(10_800 * MB)), 4096);
+        assert_eq!(window_mapped_default_for(false, false, Some(15_209 * MB)), 4096);
     }
 }
 
@@ -13832,6 +13868,8 @@ mod window_tests {
         // Without the queue's line in the way, as before: 97 (80 with the room switch off).
         assert_eq!(card_copy_line(budget, 97, budget), budget / 100 * 97);
         assert_eq!(card_copy_line(budget, 80, budget), budget / 100 * 80);
+        assert_eq!(super::copy_share_for_budget(5_038 * MIB), 88);
+        assert_eq!(super::copy_share_for_budget(budget), 97);
         // #3597's own setting, the line at 70 %: copies stop there too, switch or not.
         assert_eq!(card_copy_line(budget, 80, budget / 100 * 70), budget / 100 * 70);
 

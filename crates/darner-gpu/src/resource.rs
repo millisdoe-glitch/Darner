@@ -2169,11 +2169,26 @@ pub(crate) fn small_when_full() -> bool {
 /// The most bytes of the console layout a host copy made for want of room
 /// may take (`DARNER_SMALL_COPY_KB`, 256 KiB by default: a 256x256 texture
 /// of a byte a texel and its smaller levels).
+fn small_copy_most_for(vram_budget: Option<u64>) -> u64 {
+    if vram_budget.is_some_and(|b| b > 0 && b <= (6u64 << 30) + (512u64 << 20)) {
+        128 << 10
+    } else {
+        256 << 10
+    }
+}
+
 #[cfg(windows)]
 fn small_copy_most() -> u64 {
     static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *MOST.get_or_init(|| {
-        std::env::var("DARNER_SMALL_COPY_KB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(256).max(16) << 10
+        std::env::var("DARNER_SMALL_COPY_KB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map(|kb| kb.max(16) << 10)
+            .unwrap_or_else(|| {
+                let budget = crate::host::host().and_then(|h| h.video_memory()).map(|[b, ..]| b);
+                small_copy_most_for(budget)
+            })
     })
 }
 
@@ -3309,14 +3324,46 @@ fn room_allowed(credited: bool, budget: u64, used: u64, guard_on: bool) -> bool 
 /// list and end the run (2026-11-30, 8 GiB card); 512 MB was the free space
 /// a run that did not end there had. More free space makes the idle sweep
 /// take copies the scene is using.
+/// Low-VRAM threshold (`6.5 GiB`) matching `pool` and `host` defaults.
+const LOW_VRAM_BUDGET: u64 = (6 << 30) + (512 << 20);
+
+/// Default VRAM headroom reserved by [`keep_free_bytes`] when
+/// `DARNER_TEXTURE_KEEP_FREE_MB` is unset: `768 MiB` on `<= 6.5 GiB` budgets,
+/// `512 MiB` otherwise.
+fn default_keep_free_bytes(vram_budget: Option<u64>) -> u64 {
+    if vram_budget.is_some_and(|b| b > 0 && b <= LOW_VRAM_BUDGET) {
+        768 << 20
+    } else {
+        512 << 20
+    }
+}
+
+/// Returns host texture bytes resident on the card (excluding copies parked in
+/// system memory).
+#[cfg(any(windows, test))]
+fn on_card_host_textures(host_total: u64, parked_pc: u64) -> u64 {
+    host_total.saturating_sub(parked_pc)
+}
+
+/// Computes [`dynamic_texture_cap`] from adapter `budget`, current `used`,
+/// `keep` reserve, and `on_card_textures` bytes.
+#[cfg(any(windows, test))]
+fn dynamic_cap_for(budget: u64, used: u64, keep: u64, on_card_textures: u64) -> u64 {
+    let others = used.saturating_sub(on_card_textures);
+    budget.saturating_sub(keep).saturating_sub(others)
+}
+
 #[cfg(windows)]
 fn keep_free_bytes() -> u64 {
     static KEEP: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *KEEP.get_or_init(|| {
-        std::env::var("DARNER_TEXTURE_KEEP_FREE_MB")
+        let env = std::env::var("DARNER_TEXTURE_KEEP_FREE_MB")
             .ok()
-            .and_then(|v| v.trim().parse::<u64>().ok())
-            .map_or(512 << 20, |mb| mb.min(8192) << 20)
+            .and_then(|v| v.trim().parse::<u64>().ok());
+        match env {
+            Some(mb) => mb.min(8192) << 20,
+            None => default_keep_free_bytes(crate::host::host().and_then(|h| h.video_memory()).map(|[b, ..]| b)),
+        }
     })
 }
 
@@ -3331,9 +3378,11 @@ fn dynamic_texture_cap(memory: Option<[u64; 4]>) -> Option<u64> {
         return None;
     }
     let [budget, used, ..] = memory?;
-    let total = HOST_TEXTURES[1].load(std::sync::atomic::Ordering::Relaxed);
-    let others = used.saturating_sub(total);
-    Some(budget.saturating_sub(keep).saturating_sub(others))
+    let on_card = on_card_host_textures(
+        HOST_TEXTURES[1].load(std::sync::atomic::Ordering::Relaxed),
+        crate::pool::parked_now()[1],
+    );
+    Some(dynamic_cap_for(budget, used, keep, on_card))
 }
 
 fn first_upload_allowance_mb() -> u64 {
@@ -3382,8 +3431,11 @@ pub(crate) fn room_for_first_upload(memory: Option<[u64; 4]>, reserve: u64) -> b
     // (render targets, buffers, scratch) and that reserve, so it moves with
     // the scene instead of a fixed byte count.
     if let Some(cap) = dynamic_texture_cap(memory) {
-        let total = HOST_TEXTURES[1].load(std::sync::atomic::Ordering::Relaxed);
-        if total.saturating_add(reserve) > cap {
+        let on_card = on_card_host_textures(
+            HOST_TEXTURES[1].load(std::sync::atomic::Ordering::Relaxed),
+            crate::pool::parked_now()[1],
+        );
+        if on_card.saturating_add(reserve) > cap {
             FIRST_UPLOAD_REASONS[FirstUpload::ExplicitBudget as usize]
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             return false;
@@ -3593,6 +3645,7 @@ pub(crate) fn targets_room_kept(memory: Option<[u64; 4]>) -> u64 {
             .map(|mb| mb.min(8192) << 20)
     });
     let most = requested.unwrap_or(match memory {
+        Some([budget, ..]) if budget <= (6u64 << 30) + (512u64 << 20) => 1536 << 20,
         Some([budget, ..]) if budget <= (8u64 << 30) => 2560 << 20,
         _ => 3072 << 20,
     });
@@ -3813,7 +3866,19 @@ pub(crate) fn room_line(budget: u64) -> u64 {
     static FRAMEGEN_RESERVE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let framegen_reserve = *FRAMEGEN_RESERVE
         .get_or_init(|| std::env::var_os("DARNER_FRAMEGEN_ROOM_RESERVE").is_some());
-    room_line_for(budget, percent, framegen_reserve, crate::streamline::framegen_available())
+    room_line_capped(budget, percent, framegen_reserve, crate::streamline::framegen_available())
+}
+
+/// Caps default (unset `percent`) [`room_line_for`] at 82% on `<= 6.5 GiB`
+/// adapters to match `DARNER_POOL_TRIM` and trigger eviction before overcommit.
+#[cfg(any(windows, test))]
+fn room_line_capped(budget: u64, percent: Option<u64>, framegen_reserve: bool, framegen_available: bool) -> u64 {
+    let line = room_line_for(budget, percent, framegen_reserve, framegen_available);
+    if percent.is_none() && budget > 0 && budget <= LOW_VRAM_BUDGET {
+        line.min(budget / 100 * 82)
+    } else {
+        line
+    }
 }
 
 /// The line [`room`] weighs against for a budget of `budget` (the capped
@@ -4342,6 +4407,21 @@ fn soft_keep(filled: u64, soft: u64, kept: (u64, u64)) -> (u64, u64) {
     if idle_ms > SOFT_IDLE_MS { (SOFT_IDLE_MS, over) } else { (idle_ms, most.max(over)) }
 }
 
+/// Combines static `DARNER_TEXTURE_SOFT_MB` (`soft` vs `total_textures`) with
+/// [`dynamic_texture_cap`] (`dynamic` vs `on_card_textures`) so an explicit or
+/// play-default soft limit never suppresses dynamic low-VRAM protection.
+fn effective_sweep_keep(
+    card_keep: (u64, u64),
+    total_textures: u64,
+    soft: Option<u64>,
+    on_card_textures: u64,
+    dynamic: Option<u64>,
+) -> ((u64, u64), bool) {
+    let after_soft = soft.map_or(card_keep, |cap| soft_keep(total_textures, cap, card_keep));
+    let after_dyn = dynamic.map_or(after_soft, |cap| soft_keep(on_card_textures, cap, after_soft));
+    (after_dyn, after_dyn != card_keep)
+}
+
 /// Lets go of the host copies of textures the title fills that nothing
 /// names any more: placed textures were never released (one host texture
 /// per address and description ever viewed: 18,639 of them, 2.5 GB, after
@@ -4415,18 +4495,17 @@ pub(crate) fn let_go_idle() {
         _ => (crate::host::vram_idle_ms(memory), u64::MAX),
     };
     let (idle_ms, most, unmapped_only) = idle_sweep_policy(host_idle, card_rule);
-    // Past the soft budget the copies idle for a while go down to it, as on
-    // a full card; nothing is refused for it ([`room`] stands).
-    let (idle_ms, most) = match soft_budget().or_else(|| dynamic_texture_cap(memory)) {
-        Some(soft) => {
-            let filled = HOST_TEXTURES[1].load(Relaxed);
-            let kept = soft_keep(filled, soft, (idle_ms, most));
-            if kept != (idle_ms, most) {
-                SOFT_SWEEPS.fetch_add(1, Relaxed);
-            }
-            kept
+    // Past the soft budget or dynamic card headroom, idle copies go down to
+    // whichever cap is tighter; nothing is refused for it ([`room`] stands).
+    let (idle_ms, most) = {
+        let filled = HOST_TEXTURES[1].load(Relaxed);
+        let on_card = on_card_host_textures(filled, crate::pool::parked_now()[1]);
+        let (kept, triggered) =
+            effective_sweep_keep((idle_ms, most), filled, soft_budget(), on_card, dynamic_texture_cap(memory));
+        if triggered {
+            SOFT_SWEEPS.fetch_add(1, Relaxed);
         }
-        None => (idle_ms, most),
+        kept
     };
     // For the trail (`crate::host::trail`): how many went, their bytes,
     // and the first one.
@@ -9936,10 +10015,24 @@ float4 lit() : SV_Target { return 1.0; }
     #[test]
     fn past_the_soft_budget_idle_copies_go_down_to_it() {
         let gb = 1u64 << 30;
+        let mb = 1u64 << 20;
         assert_eq!(soft_keep(6 * gb, 7 * gb, (600_000, u64::MAX)), (600_000, u64::MAX));
         assert_eq!(soft_keep(9 * gb, 7 * gb, (600_000, u64::MAX)), (SOFT_IDLE_MS, 2 * gb));
         assert_eq!(soft_keep(9 * gb, 7 * gb, (1_500, 3 * gb)), (1_500, 3 * gb));
         assert_eq!(soft_keep(9 * gb, 7 * gb, (5_000, gb)), (5_000, 2 * gb));
+        // Even with DARNER_TEXTURE_SOFT_MB=3000, dynamic headroom still caps on-card textures.
+        let on_card = on_card_host_textures(2400 * mb, 400 * mb);
+        assert_eq!(on_card, 2000 * mb);
+        let dyn_cap = dynamic_cap_for(5038 * mb, 5000 * mb, 768 * mb, on_card);
+        assert_eq!(dyn_cap, 1270 * mb);
+        assert_eq!(
+            effective_sweep_keep((600_000, u64::MAX), 2400 * mb, Some(3000 * mb), on_card, Some(dyn_cap)),
+            ((SOFT_IDLE_MS, 730 * mb), true)
+        );
+        assert_eq!(default_keep_free_bytes(Some(5038 * mb)), 768 * mb);
+        assert_eq!(default_keep_free_bytes(Some(8192 * mb)), 512 * mb);
+        assert_eq!(room_line_capped(5038 * mb, None, false, false), 5038 * mb / 100 * 82);
+        assert_eq!(room_line_capped(8192 * mb, None, false, false), 7424 * mb);
     }
 
     #[test]

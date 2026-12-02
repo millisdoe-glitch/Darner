@@ -150,13 +150,35 @@ fn integer_format(f: DXGI_FORMAT) -> bool {
     )
 }
 
+/// Formats for which D3D12 forbids `LogicOpEnable` in blend state.
+fn logic_op_unsupported(f: DXGI_FORMAT) -> bool {
+    matches!(
+        f,
+        DXGI_FORMAT_UNKNOWN
+            | DXGI_FORMAT_R32G32B32A32_FLOAT
+            | DXGI_FORMAT_R32G32B32_FLOAT
+            | DXGI_FORMAT_R16G16B16A16_FLOAT
+            | DXGI_FORMAT_R16G16B16A16_SNORM
+            | DXGI_FORMAT_R32G32_FLOAT
+            | DXGI_FORMAT_R11G11B10_FLOAT
+            | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB
+            | DXGI_FORMAT_R8G8B8A8_SNORM
+            | DXGI_FORMAT_R16G16_FLOAT
+            | DXGI_FORMAT_R16G16_SNORM
+            | DXGI_FORMAT_R32_FLOAT
+            | DXGI_FORMAT_R8G8_SNORM
+            | DXGI_FORMAT_R16_FLOAT
+            | DXGI_FORMAT_R16_SNORM
+            | DXGI_FORMAT_R8_SNORM
+            | DXGI_FORMAT_R9G9B9E5_SHAREDEXP
+            | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB
+            | DXGI_FORMAT_B8G8R8X8_UNORM_SRGB
+    )
+}
+
 /// The title's blend state as the host takes it: blending off on integer
-/// render targets. The console ignores blending there, and titles leave it
-/// on (the world sets it on an `R8_UINT` target), but D3D12 does not allow
-/// it: vkd3d-proton refuses such a pipeline with `E_INVALIDARG` ("using
-/// integer format is not supported"), and its draws are lost. With one
-/// description for every target, each target gets its own copy so the
-/// others keep theirs.
+/// render targets and conflicting `LogicOpEnable` flags cleared so D3D12
+/// does not reject the PSO with `E_INVALIDARG`.
 fn host_blend(blend: &D3D12_BLEND_DESC, targets: &D3D12_RT_FORMAT_ARRAY) -> D3D12_BLEND_DESC {
     let count = (targets.NumRenderTargets as usize).min(8);
     let per_target = blend.IndependentBlendEnable.as_bool();
@@ -165,17 +187,67 @@ fn host_blend(blend: &D3D12_BLEND_DESC, targets: &D3D12_RT_FORMAT_ARRAY) -> D3D1
             .BlendEnable
             .as_bool()
     };
-    if !(0..count).any(|i| integer_format(targets.RTFormats[i]) && blends(i)) {
+    let int_blend = (0..count).any(|i| integer_format(targets.RTFormats[i]) && blends(i));
+    let will_independent = per_target || int_blend;
+    let bad_logic_op = if will_independent {
+        blend.RenderTarget.iter().any(|rt| rt.LogicOpEnable.as_bool())
+    } else {
+        blend.RenderTarget[0].LogicOpEnable.as_bool()
+            && (blend.RenderTarget[0].BlendEnable.as_bool()
+                || count == 0
+                || logic_op_unsupported(targets.RTFormats[0]))
+    };
+    if !int_blend && !bad_logic_op {
         return *blend;
     }
     let mut host = *blend;
-    if !per_target {
-        host.IndependentBlendEnable = true.into();
-        host.RenderTarget = [blend.RenderTarget[0]; 8];
+    if int_blend {
+        if !per_target {
+            host.IndependentBlendEnable = true.into();
+            host.RenderTarget = [blend.RenderTarget[0]; 8];
+        }
+        for i in 0..count {
+            if integer_format(targets.RTFormats[i]) {
+                host.RenderTarget[i].BlendEnable = false.into();
+            }
+        }
     }
-    for i in 0..count {
-        if integer_format(targets.RTFormats[i]) {
-            host.RenderTarget[i].BlendEnable = false.into();
+    if bad_logic_op {
+        if host.IndependentBlendEnable.as_bool() {
+            for rt in &mut host.RenderTarget {
+                rt.LogicOpEnable = false.into();
+            }
+        } else {
+            host.RenderTarget[0].LogicOpEnable = false.into();
+        }
+    }
+    host
+}
+
+/// Sanitize rasterizer state against D3D12 `CreateGraphicsPipelineState` `E_INVALIDARG`
+/// rules: clamp non-finite biases and clear `ForcedSampleCount` when invalid or paired
+/// with depth/stencil or MSAA targets.
+fn host_rasterizer(
+    rasterizer: &D3D12_RASTERIZER_DESC,
+    depth_format: DXGI_FORMAT,
+    depth: &D3D12_DEPTH_STENCIL_DESC,
+    samples: DXGI_SAMPLE_DESC,
+) -> D3D12_RASTERIZER_DESC {
+    let mut host = *rasterizer;
+    if !host.DepthBiasClamp.is_finite() {
+        host.DepthBiasClamp = 0.0;
+    }
+    if !host.SlopeScaledDepthBias.is_finite() {
+        host.SlopeScaledDepthBias = 0.0;
+    }
+    if host.ForcedSampleCount != 0 {
+        let valid_count = matches!(host.ForcedSampleCount, 1 | 4 | 8 | 16);
+        let depth_or_msaa = samples.Count > 1
+            || depth_format != DXGI_FORMAT_UNKNOWN
+            || depth.DepthEnable.as_bool()
+            || depth.StencilEnable.as_bool();
+        if !valid_count || depth_or_msaa {
+            host.ForcedSampleCount = 0;
         }
     }
     host
@@ -514,6 +586,7 @@ impl HostPipeline {
             );
         }
         let mesh = find("mesh");
+        let pixel_stage = if compute.is_some() { None } else { find("pixel") };
         let stages = if let Some(cs) = compute {
             vec![(cs, D3D12_SHADER_VISIBILITY_ALL)]
         } else {
@@ -523,7 +596,11 @@ impl HostPipeline {
                 (None, None) => return refuse("no vertex or mesh shader", shaders),
             };
             let mut stages = vec![first];
-            stages.extend(find("pixel").map(|ps| (ps, D3D12_SHADER_VISIBILITY_PIXEL)));
+            if let Some(ps) = pixel_stage
+                && ps.translated().is_some()
+            {
+                stages.push((ps, D3D12_SHADER_VISIBILITY_PIXEL));
+            }
             stages
         };
         if mesh.is_some() && !host()?.mesh_shaders() {
@@ -757,6 +834,23 @@ impl HostPipeline {
             false
         };
         let state = g.describe();
+        let mut use_depth_bounds = depth_bounds;
+        let bytecode = |bytes: &[u8]| D3D12_SHADER_BYTECODE {
+            pShaderBytecode: bytes.as_ptr().cast(),
+            BytecodeLength: bytes.len(),
+        };
+        let make_fallback_ps = || {
+            let count = (g.targets.NumRenderTargets as usize).min(8);
+            let formats: Vec<u32> = g.targets.RTFormats[..count].iter().map(|f| f.0 as u32).collect();
+            darner_shader::emit::fallback_pixel(&formats)
+        };
+        let mut fallback_ps = (pixel_stage.is_some() && stages.len() == 1).then(|| {
+            tracing::warn!(?shaders, "pixel shader did not translate: substituting fallback pixel shader");
+            make_fallback_ps()
+        });
+        let allow_retry = |r: &windows::core::Result<ID3D12PipelineState>, driver_oom_present: bool| {
+            r.as_ref().is_err_and(|e| !driver_oom_present || e.code() != windows::Win32::Foundation::E_OUTOFMEMORY)
+        };
         if mesh.is_some() {
             // "triangles": the stream names its topology since it did not
             // load from the library without one (see `mesh_pipeline`); a
@@ -770,8 +864,9 @@ impl HostPipeline {
             // linked too, is made as translated (what every such pair got
             // before linking): the driver may take it.
             let linked;
+            let mut linked_fb = None;
             let mut ms = code(0);
-            let mut ps = code(1);
+            let mut ps = fallback_ps.as_ref().map_or_else(|| code(1), |fb| bytecode(&fb.dxil));
             if mesh_shader.translated()?.mesh_requires_link {
                 use crate::shader_cache::{linked_shader, MeshLink};
                 let link = || -> Result<_, String> {
@@ -785,7 +880,10 @@ impl HostPipeline {
                         })
                         .transpose()
                         .map_err(|error| format!("pixel: {error}"))?;
-                    let pixel_dxil = pixel.as_ref().map(|pixel| pixel.dxil.as_slice());
+                    let pixel_dxil = pixel
+                        .as_ref()
+                        .map(|pixel| pixel.dxil.as_slice())
+                        .or_else(|| fallback_ps.as_ref().map(|fb| fb.dxil.as_slice()));
                     let mesh = linked_shader(&mesh_shader.container, MeshLink::Mesh(pixel_dxil))
                         .map_err(|error| format!("mesh: {error}"))?;
                     Ok((mesh, pixel))
@@ -795,26 +893,70 @@ impl HostPipeline {
                         tracing::warn!(%error, ?shaders, "mesh signature link failed: the pair as translated")
                     })
                     .ok();
-                let bytecode = |bytes: &[u8]| D3D12_SHADER_BYTECODE {
-                    pShaderBytecode: bytes.as_ptr().cast(),
-                    BytecodeLength: bytes.len(),
-                };
                 if let Some((mesh, pixel)) = &linked {
                     ms = bytecode(&mesh.dxil);
                     if let Some(pixel) = pixel {
                         ps = bytecode(&pixel.dxil);
                     }
                 }
+            } else {
+                linked = None;
             }
-            let name = super::library::name(
-                "mesh triangles",
-                &root_blob,
-                &[&code_bytes(&ms), &code_bytes(&ps)],
-                &state,
+            let mesh_name = |ms: &D3D12_SHADER_BYTECODE, ps: &D3D12_SHADER_BYTECODE| {
+                super::library::name(
+                    "mesh triangles",
+                    &root_blob,
+                    &[&code_bytes(ms), &code_bytes(ps)],
+                    &state,
+                )
+            };
+            let mut made = mesh_pipeline(
+                &host.device,
+                &root,
+                ms,
+                ps,
+                g,
+                use_depth_bounds,
+                &mesh_name(&ms, &ps),
             );
-            let pso = match mesh_pipeline(&host.device, &root, ms, ps, g, depth_bounds, &name) {
+            let naming_only = super::library::naming_only();
+            let driver_oom_present = driver_oom.is_some();
+            if !naming_only && allow_retry(&made, driver_oom_present) && linked.is_some() {
+                tracing::warn!(?shaders, "host mesh pipeline refused linked shaders; retrying unlinked");
+                ms = code(0);
+                ps = fallback_ps.as_ref().map_or_else(|| code(1), |fb| bytecode(&fb.dxil));
+                made = mesh_pipeline(&host.device, &root, ms, ps, g, use_depth_bounds, &mesh_name(&ms, &ps));
+            }
+            if !naming_only && allow_retry(&made, driver_oom_present) && use_depth_bounds {
+                tracing::warn!(?shaders, "host mesh pipeline refused depth bounds; retrying without depth bounds");
+                use_depth_bounds = false;
+                made = mesh_pipeline(&host.device, &root, ms, ps, g, use_depth_bounds, &mesh_name(&ms, &ps));
+            }
+            if !naming_only
+                && allow_retry(&made, driver_oom_present)
+                && pixel_stage.is_some()
+                && fallback_ps.is_none()
+                && !crate::memguard::deferred()
+            {
+                tracing::warn!(?shaders, "host mesh pipeline refused; retrying with fallback pixel shader");
+                let fb = fallback_ps.insert(make_fallback_ps());
+                if mesh_shader.translated().is_some_and(|t| t.mesh_requires_link)
+                    && let Ok(m) = crate::shader_cache::linked_shader(
+                        &mesh_shader.container,
+                        crate::shader_cache::MeshLink::Mesh(Some(&fb.dxil)),
+                    )
+                {
+                    let m = linked_fb.insert(m);
+                    ms = bytecode(&m.dxil);
+                } else {
+                    ms = code(0);
+                }
+                ps = bytecode(&fb.dxil);
+                made = mesh_pipeline(&host.device, &root, ms, ps, g, false, &mesh_name(&ms, &ps));
+            }
+            let pso = match made {
                 Ok(pso) => pso,
-                Err(_) if super::library::naming_only() => return None,
+                Err(_) if naming_only => return None,
                 Err(e) => {
                     let dxils: Vec<&[u8]> = stages.iter().filter_map(|(s, _)| s.translated()).map(|t| t.host.dxil.as_slice()).collect();
                     super::refused::failed("mesh", shaders, &e, &dxils, driver_oom.as_deref_mut());
@@ -842,7 +984,7 @@ impl HostPipeline {
         // shader made. Without it (refused here or by the host) the draws
         // fall back on what `draw` does for rectangles.
         let mut rect_gs = None;
-        if g.topology.0 == RECTANGLES {
+        if g.topology.0 == RECTANGLES && fallback_ps.is_none() {
             let ps = stages.get(1).and_then(|(s, _)| s.translated());
             let vs = &stages[0].0.translated()?.host.dxil;
             match darner_shader::emit::rect_list_gs(vs, ps.map(|t| &t.host.dxil[..])) {
@@ -854,16 +996,11 @@ impl HostPipeline {
             // SAFETY: a borrowed pointer the description never releases.
             pRootSignature: unsafe { std::mem::transmute_copy(&root) },
             VS: code(0),
-            PS: code(1),
-            GS: rect_gs.as_ref().map_or(D3D12_SHADER_BYTECODE::default(), |gs| {
-                D3D12_SHADER_BYTECODE {
-                    pShaderBytecode: gs.as_ptr().cast(),
-                    BytecodeLength: gs.len(),
-                }
-            }),
+            PS: fallback_ps.as_ref().map_or_else(|| code(1), |fb| bytecode(&fb.dxil)),
+            GS: rect_gs.as_ref().map_or(D3D12_SHADER_BYTECODE::default(), |gs| bytecode(gs)),
             BlendState: host_blend(&g.blend, &g.targets),
             SampleMask: g.sample_mask,
-            RasterizerState: g.rasterizer,
+            RasterizerState: host_rasterizer(&g.rasterizer, g.depth_format, &g.depth, g.samples),
             DepthStencilState: g.depth,
             InputLayout: D3D12_INPUT_LAYOUT_DESC {
                 pInputElementDescs: g.inputs.as_ptr(),
@@ -876,7 +1013,7 @@ impl HostPipeline {
                 RECTANGLES | QUADS => D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
                 _ => g.topology,
             },
-            NumRenderTargets: g.targets.NumRenderTargets,
+            NumRenderTargets: g.targets.NumRenderTargets.min(8),
             RTVFormats: g.targets.RTFormats,
             DSVFormat: g.depth_format,
             SampleDesc: g.samples,
@@ -884,22 +1021,22 @@ impl HostPipeline {
         };
         // A pipeline with the geometry stage has a name of its own in the
         // library; the others keep theirs.
-        let name = |gs: Option<&Vec<u8>>| match gs {
+        let name = |ps: &[u8], gs: Option<&[u8]>| match gs {
             Some(gs) => super::library::name(
                 "graphics rectangles",
                 &root_blob,
-                &[&code_bytes(&code(0)), &code_bytes(&code(1)), &gs[..]],
+                &[&code_bytes(&code(0)), ps, gs],
                 &state,
             ),
             None => super::library::name(
                 "graphics",
                 &root_blob,
-                &[&code_bytes(&code(0)), &code_bytes(&code(1))],
+                &[&code_bytes(&code(0)), ps],
                 &state,
             ),
         };
-        let make = |desc: &D3D12_GRAPHICS_PIPELINE_STATE_DESC, name: &str| {
-            if depth_bounds {
+        let make = |desc: &D3D12_GRAPHICS_PIPELINE_STATE_DESC, with_depth_bounds: bool, name: &str| {
+            if with_depth_bounds {
                 return graphics_depth_bounds_pipeline(&host.device, &root, desc, g.depth1(), name);
             }
             super::library::pipeline(
@@ -910,28 +1047,46 @@ impl HostPipeline {
                 || unsafe { host.device.CreateGraphicsPipelineState(desc) },
             )
         };
-        let mut made = make(&desc, &name(rect_gs.as_ref()));
-        if made.is_err() && super::library::naming_only() {
+        let initial_ps = code_bytes(&desc.PS);
+        let mut made = make(&desc, use_depth_bounds, &name(&initial_ps, rect_gs.as_deref()));
+        let naming_only = super::library::naming_only();
+        if made.is_err() && naming_only {
             return None;
         }
-        if made.as_ref().is_err_and(|e| driver_oom.is_none() || e.code() != windows::Win32::Foundation::E_OUTOFMEMORY)
-            && rect_gs.is_some() && !crate::memguard::deferred()
-        {
+        let driver_oom_present = driver_oom.is_some();
+        if allow_retry(&made, driver_oom_present) && rect_gs.is_some() && !crate::memguard::deferred() {
             // The host refused the geometry stage: once more without it.
             tracing::warn!(?shaders, "host pipeline refused with the rectangle geometry stage");
             host.log_messages();
             desc.GS = D3D12_SHADER_BYTECODE::default();
             rect_gs = None;
-            made = make(&desc, &name(None));
+            made = make(&desc, use_depth_bounds, &name(&initial_ps, None));
+        }
+        if allow_retry(&made, driver_oom_present) && use_depth_bounds {
+            tracing::warn!(?shaders, "host pipeline refused with depth bounds; retrying without depth bounds");
+            host.log_messages();
+            use_depth_bounds = false;
+            made = make(&desc, false, &name(&initial_ps, rect_gs.as_deref()));
+        }
+        if allow_retry(&made, driver_oom_present)
+            && pixel_stage.is_some()
+            && fallback_ps.is_none()
+            && !crate::memguard::deferred()
+        {
+            tracing::warn!(?shaders, "host pipeline refused; retrying with fallback pixel shader");
+            host.log_messages();
+            let fb = fallback_ps.insert(make_fallback_ps());
+            desc.PS = bytecode(&fb.dxil);
+            desc.GS = D3D12_SHADER_BYTECODE::default();
+            rect_gs = None;
+            use_depth_bounds = false;
+            made = make(&desc, false, &name(&fb.dxil, None));
         }
         let pso = match made {
             Ok(pso) => pso,
             Err(e) => {
                 let dxils: Vec<&[u8]> = stages.iter().filter_map(|(s, _)| s.translated()).map(|t| t.host.dxil.as_slice()).collect();
                 if super::refused::failed("graphics", shaders, &e, &dxils, driver_oom) {
-                    return None;
-                }
-                if depth_bounds {
                     return None;
                 }
                 // SAFETY: as above.
@@ -943,7 +1098,7 @@ impl HostPipeline {
         tracing::debug!(
             ?shaders,
             depth = ?g.depth,
-            depth_bounds,
+            depth_bounds = use_depth_bounds,
             dsv = g.depth_format.0,
             targets = ?&g.targets.RTFormats[..g.targets.NumRenderTargets.min(8) as usize],
             blend = ?g.blend.RenderTarget[0],
@@ -968,7 +1123,7 @@ impl HostPipeline {
                         f.StencilFailOp.0, f.StencilDepthFailOp.0, f.StencilPassOp.0, f.StencilFunc.0
                     )
                 };
-                let bounds = if depth_bounds { " bounds true" } else { "" };
+                let bounds = if use_depth_bounds { " bounds true" } else { "" };
                 format!(
                     "depth {} write {} func {}{bounds}; stencil {} read {:#x} write {:#x} front [{}] back [{}]; cull {} front-ccw {}; blend {} src {} dst {} op {} mask {:#x}",
                     d.DepthEnable.as_bool(),
@@ -1133,7 +1288,10 @@ fn mesh_pipeline(
             ps: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, ps),
             blend: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND, host_blend(&g.blend, &g.targets)),
             mask: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK, g.sample_mask),
-            raster: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, g.rasterizer),
+            raster: Sub(
+                D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER,
+                host_rasterizer(&g.rasterizer, g.depth_format, &g.depth, g.samples),
+            ),
             depth,
             targets: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS, g.targets),
             dsv: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT, g.depth_format),
@@ -1152,7 +1310,10 @@ fn mesh_pipeline(
             ps: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, ps),
             blend: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND, host_blend(&g.blend, &g.targets)),
             mask: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK, g.sample_mask),
-            raster: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, g.rasterizer),
+            raster: Sub(
+                D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER,
+                host_rasterizer(&g.rasterizer, g.depth_format, &g.depth, g.samples),
+            ),
             depth: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1, g.depth1()),
             targets: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS, g.targets),
             dsv: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT, g.depth_format),
@@ -1350,6 +1511,65 @@ fn root_signature(
     root_signature_in(device, params, samplers, compute, root_cache_on(), &ROOT_SIGNATURES)
 }
 
+fn bindless_heaps_supported(device: &ID3D12Device) -> bool {
+    static CACHE: std::sync::Mutex<Vec<((u32, i32), bool)>> = std::sync::Mutex::new(Vec::new());
+    // SAFETY: GetAdapterLuid returns a plain value for any valid ID3D12Device.
+    let luid = unsafe { device.GetAdapterLuid() };
+    let key = (luid.LowPart, luid.HighPart);
+    if let Some(&(_, supported)) = CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .find(|&&(k, _)| k == key)
+    {
+        return supported;
+    }
+
+    let mut model = D3D12_FEATURE_DATA_SHADER_MODEL {
+        HighestShaderModel: D3D_SHADER_MODEL_6_6,
+    };
+    // SAFETY: the feature query writes the structure of the given size.
+    let asked = unsafe {
+        device.CheckFeatureSupport(
+            D3D12_FEATURE_SHADER_MODEL,
+            (&raw mut model).cast(),
+            size_of_val(&model) as u32,
+        )
+    };
+    let supported = asked.is_ok()
+        && model.HighestShaderModel.0 >= D3D_SHADER_MODEL_6_6.0
+        && {
+            let desc = D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
+                Version: D3D_ROOT_SIGNATURE_VERSION_1_1,
+                Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 {
+                    Desc_1_1: D3D12_ROOT_SIGNATURE_DESC1 {
+                        Flags: D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED
+                            | D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED,
+                        ..Default::default()
+                    },
+                },
+            };
+            // SAFETY: static descriptor; the temporary serialized blob is read and dropped immediately.
+            unsafe {
+                let mut blob: Option<ID3DBlob> = None;
+                D3D12SerializeVersionedRootSignature(&desc, &mut blob, None).is_ok()
+                    && blob.is_some_and(|blob| {
+                        let bytes = std::slice::from_raw_parts(
+                            blob.GetBufferPointer().cast::<u8>(),
+                            blob.GetBufferSize(),
+                        );
+                        device.CreateRootSignature::<ID3D12RootSignature>(0, bytes).is_ok()
+                    })
+            }
+        };
+
+    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if !cache.iter().any(|&(k, _)| k == key) {
+        cache.push((key, supported));
+    }
+    supported
+}
+
 fn root_signature_in(
     device: &ID3D12Device,
     params: &[D3D12_ROOT_PARAMETER1],
@@ -1358,14 +1578,15 @@ fn root_signature_in(
     cached: bool,
     cache: &std::sync::RwLock<Option<RootSigMap>>,
 ) -> windows::core::Result<(ID3D12RootSignature, Arc<[u8]>)> {
-    let input = if compute {
+    let mut flags = if compute {
         D3D12_ROOT_SIGNATURE_FLAG_NONE
     } else {
         D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT
     };
-    let flags = input
-        | D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED
-        | D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED;
+    if bindless_heaps_supported(device) {
+        flags |= D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED
+            | D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED;
+    }
     let key = cached.then(|| root_sig_key(device, flags, params, samplers)).flatten();
     if let Some(key) = &key
         && let Some(entry) = cache
@@ -1606,6 +1827,62 @@ mod tests {
         let mut t = targets(&[DXGI_FORMAT_R8G8B8A8_UNORM]);
         t.RTFormats[1] = DXGI_FORMAT_R8_UINT;
         assert_eq!(host_blend(&blending(false), &t), blending(false));
+    }
+
+    #[test]
+    fn logic_op_conflicts_are_cleared_while_valid_logic_op_stays() {
+        let mut logic = GraphicsState::default().blend;
+        logic.RenderTarget[0].BlendEnable = false.into();
+        logic.RenderTarget[0].LogicOpEnable = true.into();
+        logic.RenderTarget[0].LogicOp = D3D12_LOGIC_OP_XOR;
+
+        let valid_t = targets(&[DXGI_FORMAT_R8G8B8A8_UNORM]);
+        assert_eq!(host_blend(&logic, &valid_t), logic);
+
+        // Float / sRGB / 0-RT cannot enable logic ops in D3D12.
+        for bad_t in [
+            targets(&[DXGI_FORMAT_R16G16B16A16_FLOAT]),
+            targets(&[DXGI_FORMAT_R8G8B8A8_UNORM_SRGB]),
+            targets(&[]),
+        ] {
+            let fixed = host_blend(&logic, &bad_t);
+            assert!(!fixed.RenderTarget[0].LogicOpEnable.as_bool());
+        }
+
+        // Enabling both BlendEnable and LogicOpEnable, or IndependentBlendEnable + LogicOpEnable.
+        let mut both = logic;
+        both.RenderTarget[0].BlendEnable = true.into();
+        assert!(!host_blend(&both, &valid_t).RenderTarget[0].LogicOpEnable.as_bool());
+
+        let mut ind = logic;
+        ind.IndependentBlendEnable = true.into();
+        assert!(!host_blend(&ind, &valid_t).RenderTarget[0].LogicOpEnable.as_bool());
+    }
+
+    #[test]
+    fn rasterizer_sanitizes_forced_samples_and_non_finite_bias() {
+        let mut r = GraphicsState::default().rasterizer;
+        r.ForcedSampleCount = 4;
+        r.DepthBiasClamp = f32::NAN;
+        r.SlopeScaledDepthBias = f32::INFINITY;
+        let mut depth = GraphicsState::default().depth;
+        depth.DepthEnable = false.into();
+        depth.StencilEnable = false.into();
+        let samples1 = DXGI_SAMPLE_DESC { Count: 1, Quality: 0 };
+
+        let color_only = host_rasterizer(&r, DXGI_FORMAT_UNKNOWN, &depth, samples1);
+        assert_eq!(color_only.ForcedSampleCount, 4);
+        assert_eq!(color_only.DepthBiasClamp, 0.0);
+        assert_eq!(color_only.SlopeScaledDepthBias, 0.0);
+
+        let with_dsv = host_rasterizer(&r, DXGI_FORMAT_D32_FLOAT, &depth, samples1);
+        assert_eq!(with_dsv.ForcedSampleCount, 0);
+
+        let samples4 = DXGI_SAMPLE_DESC { Count: 4, Quality: 0 };
+        assert_eq!(host_rasterizer(&r, DXGI_FORMAT_UNKNOWN, &depth, samples4).ForcedSampleCount, 0);
+
+        r.ForcedSampleCount = 3;
+        assert_eq!(host_rasterizer(&r, DXGI_FORMAT_UNKNOWN, &depth, samples1).ForcedSampleCount, 0);
     }
 
     const VS: &str = "float4 main(uint i : SV_VertexID) : SV_Position {
@@ -2878,7 +3155,7 @@ mod tests {
                 let compute = k % 5 == 0;
                 let vis_a = if compute {
                     D3D12_SHADER_VISIBILITY_ALL
-                } else if k % 3 == 0 {
+                } else if k % 3 == 0 && host.mesh_shaders() {
                     D3D12_SHADER_VISIBILITY_MESH
                 } else {
                     D3D12_SHADER_VISIBILITY_VERTEX

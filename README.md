@@ -30,6 +30,18 @@ early development: one game runs so far, and compatibility with others varies.
 > Many errors already have an answer in
 > [docs/troubleshooting.md](docs/troubleshooting.md): look there first.
 
+## About This Fork (6 GB VRAM / 16 GB RAM & PSO Compatibility Build)
+
+This fork ([`millisdoe-glitch/Darner`](https://github.com/millisdoe-glitch/Darner), branch `low-vram-6gb`) is based on upstream [Darner](https://codeberg.org/TrustNo1-Coder/Darner) (commit `0f8f872`) with experimental patches aimed at **6 GB VRAM + 16 GB RAM** GPUs and stricter **D3D12** drivers:
+
+- **Automatic texture quality tiering (`resource/quality.rs`, `tiles.rs`):** when `DARNER_TEXTURE_QUALITY` is unset or `auto` on adapters with a DXGI budget `<= 6.5 GiB`, selects `Half` (drops 1 mip level on `>= 256px` power-of-two block-compressed world textures) when host RAM is `< 24 GiB`, or `Medium` when host RAM is `>= 24 GiB`. Uncompressed UI/screen art and non-power-of-two textures remain full resolution, and `DARNER_TILES=auto` yields when texture quality reduction is active.
+- **Low-VRAM & shared-memory budget tuning (`pool.rs`, `resource.rs`, `draw.rs`, `host.rs`, `shadow.rs`, `residency.rs`):**
+  - Enables `DARNER_POOL_TRIM=auto` on `< 24 GiB` RAM or `<= 6.5 GiB` VRAM with an `82%` card target (`card_target_for`), `82%` room line (`room_line_capped`), `72%` texture-park target (`park_percent_for_budget`), `88%` buffer-copy card ceiling (`copy_share_for_budget`), `128 KiB` small-copy limit (`small_copy_most_for`), and `768 MiB` keep-free reserve (`default_keep_free_bytes`).
+  - Caps auto `GPU_UPLOAD` BAR windows (`DARNER_WINDOWS_BAR_MB`) at `128 MiB` on `<= 6.5 GiB` adapters (`window_mapped_default_for`), separates on-card textures from system-parked textures (`on_card_host_textures`), ensures `DARNER_TEXTURE_SOFT_MB` does not suppress dynamic VRAM headroom sweeps (`effective_sweep_keep`), accelerates idle eviction (`8% / 12%`, `3 s / 1 s`), pauses `grow_small` above `84%` VRAM, and relaxes 16 GB RAM physical pressure thresholds (`1536 / 2560 MiB`) when `>= 8 GiB` commit headroom remains.
+- **D3D12 PSO & shader fallback resilience (`pipeline/host.rs`, `darner-shader/src/emit/mod.rs`):** probes `CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED` / `SAMPLER_HEAP_DIRECTLY_INDEXED` support (`bindless_heaps_supported`) before root-signature creation, clears invalid `LogicOpEnable`, `ForcedSampleCount`, and non-finite bias combinations (`host_blend`, `host_rasterizer`), provides a minimal SM 6.6 `fallback_pixel` DXIL emitter, and adds a graphics/mesh PSO retry cascade (dropping rectangle GS, depth bounds, or substituting `fallback_pixel`).
+
+> **Note:** Prebuilt releases from this fork include **only `darner.exe`** built from this repository (GPLv3) plus optional launch preset scripts — no game files, keys, or third-party DLLs are included. For 6 GB VRAM + 16 GB RAM hardware, launching with `--series-s --set DARNER_PAGE_BUFFERS=3` is recommended (with optional `--set DARNER_TEXTURE_SOFT_MB=2200` if system/shared RAM stays tight).
+
 ## Frame generation: what your card supports
 
 | Your card | Frame generation | Limits |
@@ -60,8 +72,9 @@ early development: one game runs so far, and compatibility with others varies.
 
 **The easy way: one file, nothing to build**
 
-1. Download `darner.exe` from the
-   [latest release](https://codeberg.org/TrustNo1-Coder/Darner/releases/latest).
+1. Download `darner.exe` from this fork's
+   [latest release](https://github.com/millisdoe-glitch/Darner/releases/latest)
+   (or [upstream Codeberg](https://codeberg.org/TrustNo1-Coder/Darner/releases/latest)).
 2. Put it into the folder of **your own dump** of the title's Xbox Series
    folder, next to `game_scarlett_master.exe`.
 3. Double-click it. Windows may say the publisher is unknown (the file is not
