@@ -289,7 +289,7 @@ pub(crate) fn host_list<'a>(this: This) -> Option<&'a crate::host::HostList> {
 /// ([`crate::indirect::merge`]), and for calls that only change the binding
 /// ([`with_binding`]).
 #[cfg(windows)]
-fn host_list_held<'a>(this: This) -> Option<&'a crate::host::HostList> {
+pub(crate) fn host_list_held<'a>(this: This) -> Option<&'a crate::host::HostList> {
     if this.is_null() {
         return None;
     }
@@ -1739,7 +1739,7 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
             #[cfg(feature = "diagnostics")]
             list.note_op(|| format!("copy resource {src:?} to {dst:?}"));
             // SAFETY: an open list and live textures.
-            unsafe { list.list.CopyResource(to, from) };
+            { let _m = crate::marks::copy(&*list.list, "title: copy resource"); unsafe { list.list.CopyResource(to, from) }; }
             // As for a region copy (`crate::resource::placed_twins`).
             for (twin, twin_levels) in crate::resource::placed_twins(dst) {
                 // A whole copy only into a twin of as many levels and a format
@@ -1780,7 +1780,7 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
                 ensure_state(list, twin, COPY_DEST);
                 if alike {
                     // SAFETY: an open list; live textures laid out alike.
-                    unsafe { list.list.CopyResource(other, from) };
+                    { let _m = crate::marks::copy(&*list.list, "title: copy resource, placed twin"); unsafe { list.list.CopyResource(other, from) }; }
                     continue;
                 }
                 use windows::Win32::Graphics::Direct3D12::{

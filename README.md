@@ -21,9 +21,9 @@ early development: one game runs so far, and compatibility with others varies.
 >    `darner-play-<date>-<time>-<number>.log` (from `darner.exe`) or
 >    `darner-nvidia-<date>-<time>.log` (from the script launcher). The window
 >    shows its path at the start, on the line `Log: ...`.
-> 2. **The crash log**: `%LOCALAPPDATA%\Darner\data\7952987A\crashes.log`, and,
+> 2. **The crash log**: `%LOCALAPPDATA%\Darner\data\<title id>\crashes.log`, and,
 >    if there is one from that run, the newest `darner-<date>-<time>-<number>.crash.log`
->    in `%LOCALAPPDATA%\Darner\data\7952987A\temp\`.
+>    in `%LOCALAPPDATA%\Darner\data\<title id>\temp\`.
 >
 > Also say which GPU, Windows version (10 or 11) and release you used.
 >
@@ -63,7 +63,7 @@ early development: one game runs so far, and compatibility with others varies.
 1. Download `darner.exe` from the
    [latest release](https://github.com/tyr0nsur/Darner/releases/latest).
 2. Put it into the folder of **your own dump** of the title's Xbox Series
-   build v1.0.2.1, next to `game_scarlett_master.exe`.
+   folder, next to `game_scarlett_master.exe`.
 3. Double-click it. Windows may say the publisher is unknown (the file is not
    signed): "More info", then "Run anyway".
 
@@ -886,6 +886,7 @@ For logs and tests:
 | `DARNER_AHEAD_ADMIT_WAIT_PCT` | 0 to 100 (percent) | 25% | *Advanced.* With DARNER_AHEAD_ADMIT=1: how much of the last second the submitting thread must spend waiting for the card before the card counts as busy and the upload limits apply. | Not measured. |
 | `DARNER_ALIAS_COPY` | 0 = off, 1 = single-level textures only | on (not set: all kinds) | *Advanced.* When the game uses one piece of memory as two different textures, what shaders wrote into one is copied into the other, so it is not read as black (sky light, light probes, bounced light). 0 turns it off and those reads come out black; 1 limits it to textures of one level and one layer, as first made. | Not measured. |
 | `DARNER_ALIAS_DIRECT` | 1 = on | off (not set) | *Advanced.* Those copies between two textures sharing memory go texture to texture without a buffer between when the formats allow it (one copy instead of two). In a play run that was 81 copies a frame, 8.4 ms of card time. The picture should not change. | Could save GPU time; not measured. |
+| `DARNER_ALIAS_SHARE` | 1 = on | off (not set) | *Advanced.* When the game writes light into a texture with shaders and reads the same memory as another texture in a packed light format, both use one texture on the card instead of two with a copy between them. Needs a card with relaxed format casting. Such a texture is never parked in PC memory or cut by texture quality. | Could save GPU time: 260 copies and 2.0 ms of card time a frame, measured by the change's author on an RTX 5080; not measured here. |
 | `DARNER_BAKE_EXACT` | 0 = off | on (not set) | *Advanced.* When the game bakes skin and decorations into textures of its own, the textures it reads are taken exactly as game memory holds them at that moment. Without it, coloured specks could be baked onto a face for a whole scene. | Not measured. |
 | `DARNER_BAKE_SETTLE` | 0 = off | on (not set) | *Advanced.* Before such a bake reads game memory, the card's work still running is finished first. Without it skin showed colour noise like TV static. | Not measured. |
 | `DARNER_BAKE_SOURCES` | 0 = off | on (not set) | *Advanced.* Before a decoration bake draws, only the textures it actually uses are uploaded right away. 0 uploads the whole world's indexed textures instead (see DARNER_BAKE_TEXTURES_MS), which could stall for up to 1.5 s. | On avoids stalls of up to 1.5 s at bakes. |
@@ -1077,7 +1078,7 @@ For logs and tests:
 
 </details>
 
-<details><summary><b>Copies and buffers</b> (126 settings)</summary>
+<details><summary><b>Copies and buffers</b> (128 settings)</summary>
 
 | Setting | Values | Default | What it does | Performance |
 | --- | --- | --- | --- | --- |
@@ -1096,6 +1097,7 @@ For logs and tests:
 | `DARNER_CARD_FORWARD` | 1 = on | off (not set) | *Advanced.* A copy done on the card that has not come back to game memory yet is passed on to the other copy that needs it, on the card, so the next submission does not wait for it. | Not measured. |
 | `DARNER_CARD_HASH_LEN` | 0 = whole buffer | on (not set) | *Advanced.* The card's change checks of a small buffer's copy cover only the buffer's own bytes, not the padding up to 64 KB. 0 checks the whole padded buffer. | Not measured. |
 | `DARNER_CARD_REHASH_RUNS` | 0, 1 | 1 (on) in darner.exe, off otherwise | *Advanced.* After changes are sent up to buffer copies on the card, the pieces to check again are hashed in runs of touching pieces, in one pass, instead of one pass per range sent (514 passes a frame in one run). | Fewer GPU passes. |
+| `DARNER_CBV_ALIGN` | 0, 1, 2 (0 = off) | 0 (off) | *Advanced.* Experimental, and only with DARNER_HEAP_TWIN=1 (left off without it). The game's code is changed when it loads so that its constant data starts on 256 bytes, as the graphics card needs, and the card reads it where the game wrote it instead of from a copy made for every draw. 1 for the constants of draws and dispatches; 2 also for the per-view and material constants. Only for the known game build; each changed place is checked first. Turn it off if the picture breaks (faces, hair, water, flicker). | Not measured here; its author found most of the frame's freshly made descriptor tables held such constants. |
 | `DARNER_CBV_ONCE` | 1 = on | off (not set) | *Advanced.* Constant views of the same bytes share one copy instead of each making its own. | Not measured. |
 | `DARNER_COPIES_IN_PLACE` | 0 = off | on (not set) | *Advanced.* The game's buffer copies are done on the card at their place in the list, in the order the game recorded them. 0 does them all at submission on the CPU, as before, in another order than the game's. | Not measured. |
 | `DARNER_COPY_ASK` | 1 = on | off (not set) | *Advanced.* Before copying into game memory, checks that the destination's memory is there and skips the copy if not. | Not measured. |
@@ -1115,6 +1117,7 @@ For logs and tests:
 | `DARNER_GUARD_HOT` | a number of ms | off (not set) | *Advanced.* A block of memory the game writes again and again is left unguarded for this long, so it does not fault on every write. Nothing is missed: it is copied at each refresh while open. | Not measured. |
 | `DARNER_GUARD_REST` | microseconds; 0 = off | 3000 microseconds | *Advanced.* A block the game just opened by writing is left open this long before it is guarded again, since the game usually keeps writing it. | Not measured. |
 | `DARNER_HEAP_HOOKS` | 1 = on | off (not set) | *Advanced.* The game's writes into its descriptor heap are hooked when it loads, so each write says which slots it changed, instead of the heap being watched and compared block by block. | Not measured. |
+| `DARNER_HEAP_TWIN` | 0, 1 (0 = off) | off (not set) | *Advanced.* Experimental. The game's graphics heap is kept as ordinary memory that Windows watches for writes, with a copy of most of it in the graphics card's memory; what the game wrote is copied into it before each submission, and the card reads and writes that copy. Shaders' writes there are never copied back. Only for the known game build. Turn it off if the picture breaks (faces, hair, water, flicker). | Not measured here; its author measured frames of 71 ms becoming 59 ms on an RTX 5080 (Series X profile, 1440p). Uses about 174 MB more graphics memory, which needs Resizable BAR. |
 | `DARNER_INPLACE` | 0, 1, 2, 3 (0 = off) | 0 (off) | *Advanced.* Lets the card use some of the game's memory directly instead of keeping a copy of it: 1 for memory outside buffers, 2 for buffers too, 3 and up only where the copy would otherwise sit in system memory. Experimental; do not combine 2 with the relay (on by default). | Not measured; locks the used pages in RAM (up to DARNER_INPLACE_MB). |
 | `DARNER_INPLACE_MB` | a number of MB | 4096 MB (only with DARNER_INPLACE) | *Advanced.* The most game memory used in place at once with DARNER_INPLACE. Using memory in place locks it into RAM, also parts the game never touched. | Higher can use more RAM. |
 | `DARNER_INPLACE_VIEW` | 0, 1, 2 (0 = off) | 0 (off) | *Advanced.* Lets the card use the game's mapped-page memory directly where its copy would otherwise sit in system memory: 1 for memory outside buffers, 2 for buffers too. Experimental. | Not measured. |
@@ -1218,6 +1221,7 @@ For logs and tests:
 | `DARNER_ADVISOR_FIRST` | 0 = never | on (not set) | On the first start of each new build, the WHAT LIMITS FPS line is shown for one minute to explain what the game is doing. 0 stops that. | None. |
 | `DARNER_DARK_TITLE` | auto, 1 = always dark, 0 = leave alone | auto (follows the Windows app theme) | The colour of the game window's title bar. By default it follows the Windows light or dark app theme; 1 always makes it dark, 0 leaves it as Windows draws it. | None. |
 | `DARNER_FPS_LINE` | 0, 1 | 1 (on) | The line at the top of the screen with the frame rate and how long each frame takes. Changes at once. Also in F1: DISPLAY AND INFO > FPS AT THE TOP. | Negligible. |
+| `DARNER_HUD_SIDE` | left, right | left | Which top corner the frame-rate line and the stats panel sit in. Use right if the game shows something of its own in the top left. Changes at once. Also in F1: DISPLAY AND INFO > FPS AND STATS POSITION. | None. |
 | `DARNER_FRAME_INTERVAL_MS` | ms, 0 to 1000; 0 = no wait | not set (darner.exe paces by FRAME RATE CAP) | The time between frames, in place of the game's own: 16.667 for 60 fps, 0 for no wait. Overrides the F1 FRAME RATE CAP; use it for a cap the menu does not offer. | Lower allows more fps; a cap never raises fps. |
 | `DARNER_FULLSCREEN` | 0 or unset = window, 1 = on, stretch | off (not set) | 1 fills the screen with a borderless window, keeping the picture's shape (black bars where the screen's shape differs). stretch fills the whole screen. Off is a normal window you can move and resize. Also in F1: DISPLAY AND INFO > FULLSCREEN (NO BORDER). | No real difference. |
 | `DARNER_FULLSCREEN_BARS` | 0 = off | on (not set) | In fullscreen, a black window fills the bars beside or above a picture that does not match the screen's shape. 0 shows the desktop there instead. | None. |
@@ -1489,7 +1493,7 @@ For logs and tests:
 
 </details>
 
-<details><summary><b>Tests and developer tools</b> (143 settings)</summary>
+<details><summary><b>Tests and developer tools</b> (145 settings)</summary>
 
 For logs and tests:
 
@@ -1530,6 +1534,7 @@ For logs and tests:
 | `DARNER_CHECK_SR_INIT_FAIL` | 1 = on | off (not set) | Only for the frame generation self-check: makes upscaling fail to start on purpose. |
 | `DARNER_CHECK_TEARDOWN` | 0 = leave out | on (not set) | Only for the upscaler self-check: 0 leaves out shutting Streamline down at the end. |
 | `DARNER_CONSOLE_DXC` | a file path | not set | Path of a shader compiler for a developer comparison test. Not used by the game. |
+| `DARNER_COPY_MARKS` | 1 = on | off (not set) | Experimental, for GPU traces (Nsight Graphics, PIX): each copy the program records itself is wrapped in a named event saying where it comes from, so a trace can sum the copies' graphics card time by source. |
 | `DARNER_COPY_MODE` | plain, none | guarded (not set) | How the program's copies of game memory run: guarded (normal), plain, or not at all. For timing only; none breaks the picture. Only in diagnostics builds, not in the release darner.exe. |
 | `DARNER_D3D12_WARP` | 1 = on | off (not set) | Runs the game on Windows' software renderer instead of the graphics card, so a shader's bad memory access becomes a crash report instead of a GPU fault. Only in diagnostics builds, not in the release darner.exe. |
 | `DARNER_DESERIALIZE_DUMP` | a folder path | not set | Writes the descriptions of console shaders the game loads to files in that folder, for development. |
@@ -1541,6 +1546,7 @@ For logs and tests:
 | `DARNER_DXIL` | a file path to dxil.dll | the newest Windows SDK's | Which dxil.dll checks translated shaders in `darner translate --validate` and the tests. Not used by the game. |
 | `DARNER_EMIT_DUMP` | a folder path | off (not set) | Developer tool for `darner translate` and the shader tests: writes translated shaders (with --list) and the first validator failures into that folder. |
 | `DARNER_EMIT_OUT` | a folder path | off (not set) | Developer tool for `darner translate`: writes each translated shader's DXIL into that folder, to inspect with dxc. |
+| `DARNER_EXIT_AFTER_WORLD_S` | a number of seconds | off (not set) | Experimental, for unattended benchmark runs: the program ends that many seconds after the game first drew its world (a frame of 500 draws or more), so a recording script can stop without anyone at the controls. |
 | `DARNER_EXIT_CHILD` | set by a test | not set | Used only by a developer test. |
 | `DARNER_FAIL_DUMP` | a folder path | off (not set) | Developer tool for `darner translate`: saves the first 3 shaders of each translation failure reason into that folder, to work on them offline. |
 | `DARNER_FENCE_WAIT_MS` | a number of ms | no limit (not set) | A wait for the card gives up with an error after this many ms. For finding waits nothing ever ends; can break the game. |
@@ -1633,7 +1639,7 @@ For logs and tests:
 | `DARNER_WARP` | 1 | not set | Developer tests run on Microsoft's software renderer (WARP) instead of the graphics card. |
 | `DARNER_WINDOWS_BUILD` | a Windows build number, e.g. 19045 | off: the real Windows build | For tests: pretends to be that Windows build, to try the Windows 10 path (the Direct3D 12 runtime check and download). Works only as a variable present when darner.exe starts. |
 | `DARNER_WINDOW_OFFSCREEN` | 1 = on | off (not set) | For background test runs: the game window is kept off every screen, with no taskbar button, and never takes focus. |
-| `DARNER_WRITE_SITES` | a file path | off (not set) | Development tool: names a file of the game's code places that write to watched memory; places in it are patched, and new ones found are written to it. |
+| `DARNER_WRITE_SITES` | a file path, or auto | off (not set) | Development tool: names a file of the game's code places that write to watched memory; places in it are patched, and new ones found are written to it. Experimental: auto patches the two places known for the known game build (flags the game sets again at nearly every use) without a file; nothing for other builds. |
 | `DARNER_X` | none | not a setting | Not a setting: the placeholder in `--set DARNER_X=1`, the example of how to pass any setting on the command line. |
 | `DARNER_XMA_REFERENCE` | a folder path | not set | Reference audio files for a developer test of the audio decoder. |
 | `DARNER_XMA_STREAMS` | a folder path | not set | Saved audio streams for a developer test of the audio decoder. |
@@ -2057,7 +2063,7 @@ What this fork has on top of it is under
 ## Where it stands
 
 Tested on one PC: Windows 11, Ryzen 7 9800X3D, 64 GB RAM, **GeForce RTX 5070
-12 GB**; the title's Xbox Series build v1.0.2.1, Series X profile, 2560x1440
+12 GB**; the title's Xbox Series build, Series X profile, 2560x1440
 output, DLSS Quality. Frame rates are the layer's own count, in the opening
 rooms.
 
@@ -2097,7 +2103,7 @@ SSD, an NVIDIA GeForce RTX card with a recent driver (RTX 40 or later for frame
 generation, with hardware-accelerated GPU scheduling on; more than 2x needs an
 RTX 50), [Rust](https://rustup.rs) (the toolchain is pinned), the Visual Studio
 Build Tools with "Desktop development with C++", and **your own dump** of the
-title's Xbox Series build v1.0.2.1 (the folder with
+title's Xbox Series build (the folder with
 `game_scarlett_master.exe`).
 
 The translated shaders need a D3D12 runtime and GPU driver that support Shader
@@ -2195,10 +2201,9 @@ A tree of other people's work with a little on top; the history is kept.
   **[DexNom/VIctory](https://github.com/DexNom/VIctory)**,
   **[Belobug/VIctory-Belobug-AMD](https://github.com/Belobug/VIctory-Belobug-AMD)**
   and the others foxhound's README names.
-- Everyone who sent pull requests to this fork before the move; that work is
-  in the history, on the branch that was `main` until then.
-- Testing save sharing (F1 > EXPORT SAVE / IMPORT SAVE) with their own saves, in
-  discussion #520:
+- Everyone who sent pull requests to this project: they are named in
+  [CREDITS.md](CREDITS.md).
+- Testing save sharing (F1 > EXPORT SAVE / IMPORT SAVE) with their own saves:
   [DueTonight](https://github.com/DueTonight) and
   [mikan123pro](https://github.com/mikan123pro).
 - Third-party work inside the source, each credited in the file that uses it:

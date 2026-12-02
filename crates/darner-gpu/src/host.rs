@@ -2575,6 +2575,9 @@ pub(crate) struct HostList {
     epoch: std::sync::atomic::AtomicU64,
     /// The title calls that may record into the list ([`HostList::title_call`]).
     title_calls: std::sync::atomic::AtomicU64,
+    /// When the title last submitted the list, as `crate::heap_twin` counts
+    /// (0 without the twin).
+    pub(crate) twin_seq: std::sync::atomic::AtomicU64,
     /// The run of indirect executions the list's last one belongs to
     /// ([`crate::indirect::merge`]), and its execution if it is held back.
     indirect_run: Mutex<Option<(crate::indirect::merge::Run, Option<crate::indirect::merge::Held>)>>,
@@ -3303,7 +3306,7 @@ fn record_twin_copy(
     }
     let Some(through) = &twin.through else {
         // SAFETY: an open list and two live textures.
-        unsafe { list.CopyResource(to, from) };
+        { let _m = crate::marks::copy(&*list, "ours: texture twin, whole"); unsafe { list.CopyResource(to, from) }; }
         return;
     };
     // A stencil plane and its twin: each mip and slice of the plane goes
@@ -3357,12 +3360,12 @@ fn record_twin_copy(
         crate::barstat::rb(list, &[transition(through, common, dest)]);
         for (i, row) in rows.iter().enumerate() {
             let index = first_from + i as u32;
-            list.CopyTextureRegion(&placed(row), 0, 0, 0, &subresource(from, index), None);
+            { let _m = crate::marks::copy(&*list, "ours: texture twin, out to rows"); list.CopyTextureRegion(&placed(row), 0, 0, 0, &subresource(from, index), None); }
         }
         crate::barstat::rb(list, &[transition(through, dest, source)]);
         for (i, row) in rows.iter().enumerate() {
             let index = first_to + i as u32;
-            list.CopyTextureRegion(&subresource(to, index), 0, 0, 0, &placed(row), None);
+            { let _m = crate::marks::copy(&*list, "ours: texture twin, in from rows"); list.CopyTextureRegion(&subresource(to, index), 0, 0, 0, &placed(row), None); }
         }
         crate::barstat::rb(list, &[transition(through, source, common)]);
     }
@@ -5827,11 +5830,13 @@ fn split_send() -> bool {
     // The copy queue is asked for last: only a run with the switch on makes
     // it here, before the first submission is published, and the answer
     // stays (the thread that lands flights takes the same one).
-    (crate::asked_for!("DARNER_SUBMIT_SPLIT") || split2::on())
-        && relay_exact()
-        && relay_copy()
-        && send::own()
-        && host_made().is_some_and(|host| host.relay_copying().is_some())
+    (crate::asked_for!("DARNER_SUBMIT_SPLIT") || split2::on()) && can_publish()
+}
+
+/// What publishing a submission for [`sender`] needs ([`split_send`]'s text
+/// says why).
+fn can_publish() -> bool {
+    relay_exact() && relay_copy() && send::own() && host_made().is_some_and(|host| host.relay_copying().is_some())
 }
 
 /// Declared ranges passed from [`Host::card_take`] to [`Host::card_record`].
@@ -6162,25 +6167,139 @@ struct Handoff {
     /// `DARNER_SPLIT_CHECK=1`: its fills' upload memory as published
     /// (destination, source, bytes), checked before its lists go.
     fills: Option<Vec<(usize, usize, Vec<u8>)>>,
+    /// The title's submission count its lists need in the graphics heap's
+    /// twin (`crate::heap_twin::needed`; 0 without the twin).
+    twin_needed: u64,
 }
 
 // SAFETY: D3D12 objects are free-threaded; a handoff is touched by the
 // thread that publishes it and then by the sender alone.
 unsafe impl Send for Handoff {}
 
-/// With [`split_send`]: the submissions published and not taken by [`sender`]
-/// yet, oldest first; how many were published, and how many sent.
-static SENDS: Mutex<(std::collections::VecDeque<Box<Handoff>>, u64, u64)> =
+/// Whether a present with frame generation is called by the thread that
+/// sends published submissions ([`sender`]), in its place among them, and the
+/// line's thread goes on preparing the next frame's submissions meanwhile,
+/// publishing them behind it (`DARNER_PRESENT_SENT=1`; off by default: an
+/// experiment. It needs what [`split_send`] needs, the relay's second stage
+/// with its copy queue and the sends taken at preparing, and does nothing
+/// without them).
+///
+/// Why. With DLSS Frame Generation the swap chain is Streamline's, and its
+/// `Present` returns when the card has run the frame and the generated one is
+/// made: 5.4 to 8.7 ms a frame at 2x (RTX 4090, 2560x1440, DLSS Quality,
+/// traffic; runs combo-fg-2 and refresh-prof-1 of 2026-12-01, "the presenting
+/// thread ... ms in it"). The call is made by the line's thread, which is
+/// what the frame waits for there (it worked 38.0 of a 37 ms frame in
+/// refresh-prof-1: 27.4 ms in its submissions and 8.7 in the present), while
+/// some ten submissions of the next frame stood in the line and the card had
+/// nothing of ours queued for 9 ms a frame. A present without frame
+/// generation is held by a thread of its own already ([`pace`]); one with it
+/// was left out there, because Streamline reads what was tagged when the
+/// present is called and later submissions must not have been sent by then.
+///
+/// What it does. The frame's copy into the back buffer is sent where it was,
+/// and the frame's markers, constants and tags are set where they were
+/// (`crate::streamline::present_begins`), by the line's thread, in the
+/// frame's place. Only the call into the swap chain, the markers after it and
+/// the frame meter go to the sender, as an entry of [`SENDS`]. Until the
+/// sender has done it, every submission the line's thread prepares is
+/// published behind it, as with `DARNER_SUBMIT_SPLIT` (its CPU work done,
+/// nothing of it on the queue), and the sender sends them when the present
+/// has returned. So the order on the queue is what it was: the copy, the
+/// present, then the next frame's lists. Once nothing published is left the
+/// line's thread sends its submissions itself again.
+///
+/// What changes for the title: its present call returns when the line's
+/// thread has handed the present over, not when it was shown, so the title
+/// begins its next frame up to a present's length earlier. The next present
+/// waits for the one before it to have returned before it touches the swap
+/// chain ([`wait_sent`]).
+///
+/// What it gave (the same PC, on and off every 12 s of one run, with the
+/// title's window not in front, where frame generation shows one frame a
+/// present and its call takes longer than in play). Run refresh-ab-1, heavy
+/// traffic, eleven phases a side: the line's thread worked 33.0 ms a frame
+/// against 40.1, the present's part of that 1.5 against 7.6; frames 38.4
+/// against 41.0 ms, the slowest hundredth 15.8 against 13.9 a second (and
+/// 5.5 against 11.3 ms from one frame to the next in the phases with that
+/// run's other switch off). Run refresh-ab-5, lighter
+/// traffic: the thread 28.0 against 31.9 ms, but frames 33.6 against 33.2 ms:
+/// there the frame was not that thread's any more. Nothing is sent while the
+/// present stands, so the card waits for it as the thread did (6 ms a frame
+/// with nothing of ours queued), and a frame is the card's work and the
+/// present's call on end. Sending behind it without waiting needs the
+/// frame's depth and motion kept apart from the next frame's lists
+/// (`DARNER_FRAMEGEN_SNAPSHOT`), and was not tried.
+///
+/// What is published behind a present follows the split's second mode
+/// ([`split2::careful`]): a submission whose fills are left for later, or
+/// whose sends have no memory of their own, waits for the present and is sent
+/// by the line's thread, so no frame is drawn with an earlier one's bytes.
+///
+/// Not together with `DARNER_SUBMIT_SPLIT`: run refresh-ab-4 ended five
+/// seconds after that was switched on beside this, in the loading screens,
+/// with a host list that did not close. (That switch alone, on fifteen times
+/// in run refresh-ab-6 of the same build, ended no run; why the two together
+/// did was not found.)
+fn present_sent() -> bool {
+    crate::asked_for!("DARNER_PRESENT_SENT") && can_publish()
+}
+
+/// A present published for [`sender`] ([`present_sent`]): the swap chain,
+/// whether it may tear, the title's frame, what frame generation began for
+/// it and when the call was to begin.
+struct Showing {
+    chain: IDXGISwapChain3,
+    tearing: bool,
+    frame: u64,
+    presenting: Option<crate::streamline::Presenting>,
+    called: Option<Instant>,
+}
+
+// SAFETY: the swap chain is called by one thread at a time (the line's
+// thread waits for a published present before it touches the chain again,
+// `Host::present_placed`), and what frame generation began is handed over
+// whole: its token is used by the sender alone from here on.
+unsafe impl Send for Showing {}
+
+/// What the line's thread publishes for [`sender`].
+enum Published {
+    /// A submission ([`split_send`], or behind a published present).
+    Run(Box<Handoff>),
+    /// A present ([`present_sent`]).
+    Show(Box<Showing>),
+}
+
+/// With [`split_send`] or [`present_sent`]: what was published and not taken
+/// by [`sender`] yet, oldest first; how many were published, and how many
+/// done.
+static SENDS: Mutex<(std::collections::VecDeque<Published>, u64, u64)> =
     Mutex::new((std::collections::VecDeque::new(), 0, 0));
 static SENDS_MOVED: std::sync::Condvar = std::sync::Condvar::new();
+
+/// Since the last frame-rate line ([`present_sent`]): presents published,
+/// the microseconds of their calls on the sender, and submissions published
+/// behind one.
+static SHOWN_SENT: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// Whether something published is not done yet: a submission prepared now
+/// goes behind it ([`present_sent`]).
+fn sends_pending() -> bool {
+    if !EVER_PUBLISHED.load(Ordering::Relaxed) {
+        return false;
+    }
+    let sends = SENDS.lock().unwrap_or_else(|e| e.into_inner());
+    sends.1 != sends.2
+}
 
 /// Since the last frame-rate line, of [`sender`]: submissions sent,
 /// microseconds it worked, of them waiting for landings; microseconds other
 /// submissions waited for it ([`wait_sent`]).
 static SEND_STATS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
-/// A submission is published ([`split_send`]): the sender sends it.
-fn publish(handoff: Box<Handoff>) {
+/// A submission or a present is published ([`split_send`],
+/// [`present_sent`]): the sender does it.
+fn publish(published: Published) {
     static STARTED: std::sync::Once = std::sync::Once::new();
     STARTED.call_once(|| {
         if let Err(e) = std::thread::Builder::new().name("darner-send".into()).spawn(sender) {
@@ -6190,7 +6309,7 @@ fn publish(handoff: Box<Handoff>) {
     });
     EVER_PUBLISHED.store(true, Ordering::Relaxed);
     let mut sends = SENDS.lock().unwrap_or_else(|e| e.into_inner());
-    sends.0.push_back(handoff);
+    sends.0.push_back(published);
     sends.1 += 1;
     drop(sends);
     SENDS_MOVED.notify_all();
@@ -6234,16 +6353,19 @@ fn sender() {
     };
     let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         loop {
-            let handoff = {
+            let published = {
                 let mut sends = SENDS.lock().unwrap_or_else(|e| e.into_inner());
                 loop {
-                    if let Some(handoff) = sends.0.pop_front() {
-                        break handoff;
+                    if let Some(published) = sends.0.pop_front() {
+                        break published;
                     }
                     sends = SENDS_MOVED.wait(sends).unwrap_or_else(|e| e.into_inner());
                 }
             };
-            host.send_published(*handoff);
+            match published {
+                Published::Run(handoff) => host.send_published(*handoff),
+                Published::Show(showing) => host.show_published(*showing),
+            }
             SENDS.lock().unwrap_or_else(|e| e.into_inner()).2 += 1;
             SENDS_MOVED.notify_all();
         }
@@ -7791,6 +7913,14 @@ fn late_line(frames: f64) {
         return;
     }
     let sends: Vec<f64> = SEND_STATS.iter().map(|s| s.swap(0, Ordering::Relaxed) as f64 / frames).collect();
+    let [shows, show_us, behind] = [0, 1, 2].map(|i| SHOWN_SENT[i].swap(0, Ordering::Relaxed) as f64 / frames);
+    if shows > 0.0 {
+        tracing::info!(
+            "presents called by the thread that sends, per frame (DARNER_PRESENT_SENT=1): {shows:.2}, {:.2} ms in the call and \
+             what follows it; {behind:.1} submissions prepared meanwhile and published behind one",
+            show_us / 1000.0
+        );
+    }
     if sends[0] > 0.0 || split_send() {
         tracing::info!(
             "the thread that sends prepared submissions, per frame (DARNER_SUBMIT_SPLIT): {:.1} sent, it worked {:.1} ms, \
@@ -8554,6 +8684,7 @@ impl Host {
                 coming: Mutex::default(),
                 epoch: std::sync::atomic::AtomicU64::new(next_epoch()),
                 title_calls: std::sync::atomic::AtomicU64::new(0),
+                twin_seq: std::sync::atomic::AtomicU64::new(0),
                 indirect_run: Mutex::default(),
                 holding: std::sync::atomic::AtomicBool::new(false),
                 has_placed: std::sync::atomic::AtomicBool::new(false),
@@ -8842,7 +8973,7 @@ impl Host {
         let own = if send::own() { send::take(self, &dirty) } else { None };
         taking.end();
         // What the take saw of the copies' hashes ([`split2`], case 4).
-        let befores = (split2::on() || split2::check()).then(|| {
+        let befores = (split2::careful() || split2::check()).then(|| {
             let mut had: Vec<usize> = dirty
                 .iter()
                 .map(|(s, _)| s)
@@ -8918,7 +9049,7 @@ impl Host {
             if now != then {
                 split2::add(split2::stat::BEFORES_LATE, 1);
             }
-            if split2::on() { then && now } else { now }
+            if split2::careful() { then && now } else { now }
         };
         let shared = CARD_SHARED.get()?;
         let mut used: Vec<(bool, Prelude)> = Vec::new();
@@ -8978,7 +9109,7 @@ impl Host {
                         if own.is_none() && !ranges.is_empty() {
                             if let Some(staging) = staging {
                                 for &(a, b) in ranges.iter() {
-                                    list.CopyBufferRegion(&shadow.buffer, a as u64, staging, a as u64, (b - a) as u64);
+                                    { let _m = crate::marks::copy(&*list, "ours: buffer refresh from staging"); list.CopyBufferRegion(&shadow.buffer, a as u64, staging, a as u64, (b - a) as u64); }
                                 }
                             } else {
                                 self.snapshot_private_ranges(list, &shadow.buffer, |a, to, n| {
@@ -9432,7 +9563,7 @@ impl Host {
                 // SAFETY: the ranges are inside the copy and the new mapping fits their sum.
                 unsafe {
                     source(a, mapped.add(offset), b - a);
-                    list.CopyBufferRegion(destination, a as u64, &upload, offset as u64, (b - a) as u64);
+                    { let _m = crate::marks::copy(&*list, "ours: private ranges snapshot"); list.CopyBufferRegion(destination, a as u64, &upload, offset as u64, (b - a) as u64); }
                 }
                 offset += b - a;
             }
@@ -9467,7 +9598,7 @@ impl Host {
                 // SAFETY: the pieces are inside the copy and the new mapping fits their sum.
                 unsafe {
                     source(a, mapped.add(offset), b - a);
-                    list.CopyBufferRegion(destination, a as u64, &upload, offset as u64, (b - a) as u64);
+                    { let _m = crate::marks::copy(&*list, "ours: private ranges snapshot"); list.CopyBufferRegion(destination, a as u64, &upload, offset as u64, (b - a) as u64); }
                 }
                 offset += b - a;
             }
@@ -9923,7 +10054,7 @@ impl Host {
                 allocator.Reset()?;
                 list.Reset(&allocator, None)?;
                 for (shadow, lo, hi, at) in check.as_ref().map_or(&pieces, |c| &c.copies) {
-                    list.CopyBufferRegion(&buffer, *at, &shadow.buffer, *lo as u64, (*hi - *lo) as u64);
+                    { let _m = crate::marks::copy(&*list, "ours: relay card back"); list.CopyBufferRegion(&buffer, *at, &shadow.buffer, *lo as u64, (*hi - *lo) as u64); }
                 }
                 list.Close()?;
                 let lists = [Some(list.cast::<ID3D12CommandList>()?)];
@@ -10328,7 +10459,7 @@ impl Host {
                     allocator.Reset()?;
                     list.Reset(allocator, None)?;
                     for &(i, lo, hi, at) in &pieces {
-                        list.CopyBufferRegion(fetched, at, &plan.ranges[i].shadow.buffer, lo as u64, (hi - lo) as u64);
+                        { let _m = crate::marks::copy(&*list, "ours: card back"); list.CopyBufferRegion(fetched, at, &plan.ranges[i].shadow.buffer, lo as u64, (hi - lo) as u64); }
                     }
                     list.Close()?;
                     before_send(&self.queue);
@@ -10482,7 +10613,13 @@ impl Host {
     }
 
     fn send_late(&self, lists: Vec<crate::list::Detached>, order: Vec<usize>, parts: &[usize]) {
-        let apart = split_send();
+        // (Behind a published present, or whatever was published behind
+        // it and is not sent yet: published too, [`present_sent`].)
+        let behind_present = !split_send() && present_sent() && sends_pending();
+        if behind_present {
+            SHOWN_SENT[2].fetch_add(1, Ordering::Relaxed);
+        }
+        let apart = split_send() || behind_present;
         let sent = {
             let runs: Vec<&HostList> = order.iter().map(|&i| lists[i].host()).collect();
             self.submit(&runs, parts, true, apart)
@@ -10517,7 +10654,7 @@ impl Host {
         };
         // Published: in the air from here on; the sender sends it.
         if let Some(handoff) = sent.handoff {
-            publish(handoff);
+            publish(Published::Run(handoff));
         }
         LATE_STATS[0].fetch_add(1, Ordering::Relaxed);
         RELAY_MOVED.notify_one();
@@ -10586,6 +10723,42 @@ impl Host {
         number
     }
 
+    /// [`sender`]: a published present ([`present_sent`]). The call into the
+    /// swap chain, in its place among what is published; then what follows
+    /// a present (`Presenter::show`), with the presenter's lock for the
+    /// part that counts the frame. The line's thread does not hold that lock
+    /// while it waits for this ([`Host::present_placed`] waits first).
+    fn show_published(&self, s: Showing) {
+        let began = std::time::Instant::now();
+        let _showing = crate::timeline::span("the host's Present call");
+        let Showing { chain, tearing, frame, presenting, called } = s;
+        // (The call's time is counted from here, not from its publishing.)
+        let called = called.map(|_| std::time::Instant::now());
+        // SAFETY: our own live swap chain; nothing else calls it until this
+        // has returned (the next present waits for what is published).
+        let shown = unsafe { chain.Present(0, if tearing { DXGI_PRESENT_ALLOW_TEARING } else { DXGI_PRESENT(0) }) };
+        // (Refused where it may tear: once more at the next refresh, and
+        // the presents after it too, as on the line's thread.)
+        // SAFETY: as above.
+        let retry = (shown.is_err() && tearing).then(|| unsafe { chain.Present(0, DXGI_PRESENT(0)) }.0);
+        crate::streamline::present_returned(called);
+        crate::streamline::present_ends(presenting);
+        crate::streamline::fsr::presented(&chain, frame);
+        SHOWN_SENT[1].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
+        let mut presentation = self.presenter.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(p) = presentation.presenter.as_mut() else {
+            return;
+        };
+        if retry.is_some() {
+            tracing::warn!(code = %shown, frame, "a present shown at once was refused; presenting at the next refresh for the rest of the run");
+            p.presents_tearing = false;
+        } else if shown.is_err() && !p.present_refused {
+            p.present_refused = true;
+            tracing::warn!(code = %shown, frame, "a present was refused (logged once)");
+        }
+        p.shown(shown.0, retry, frame, Some(began.elapsed().as_micros() as u64));
+    }
+
     /// [`sender`]: the rest of [`Host::submit`] for a published submission
     /// ([`split_send`]), without the submission lock.
     fn send_published(&self, mut h: Handoff) {
@@ -10633,6 +10806,9 @@ impl Host {
         // The slots that waited for a texture's host copy, before the
         // lists that may read them run.
         crate::descriptor::make_waiting();
+        // What the CPU wrote in the twinned graphics heap, up before the
+        // lists run (`crate::heap_twin`, `DARNER_HEAP_TWIN`; nothing without).
+        crate::heap_twin::sync(h.twin_needed);
         // The slots its steps on the card fill, after the records.
         if let Some(slots) = h.slots.take() {
             stage.next("sending: the slots steps on the card fill");
@@ -11338,7 +11514,7 @@ impl Host {
             None
         };
         let publish = match kept {
-            Some(why) if split2::on() => {
+            Some(why) if split2::careful() => {
                 split2::add(split2::stat::KEPT + why as usize, 1);
                 wait_sent();
                 false
@@ -11396,7 +11572,7 @@ impl Host {
         // published (its number is above theirs), as the sender would have, and
         // the submission is sent here.
         let own_none = publish
-            && split2::on()
+            && split2::careful()
             && take.as_ref().is_some_and(|t| t.own.is_none() && t.dirty.iter().any(|(_, r)| !r.is_empty()));
         let publish = match split2::keep_after_take(own_none) {
             Some(_) => {
@@ -11500,6 +11676,7 @@ impl Host {
                 heaps: heaps_synced,
                 slots: later_slots,
                 fills,
+                twin_needed: crate::heap_twin::needed(runs),
             };
             let sent = Sent {
                 number: this_submission,
@@ -11523,6 +11700,9 @@ impl Host {
         // The slots that waited for a texture's host copy, before the
         // lists that may read them run.
         crate::descriptor::make_waiting();
+        // What the CPU wrote in the twinned graphics heap, up before the
+        // lists run (`crate::heap_twin`, `DARNER_HEAP_TWIN`; nothing without).
+        crate::heap_twin::sync(crate::heap_twin::needed(runs));
         // The slots its steps on the card fill, if they were left for the
         // sender and the submission was kept here after all ([`split2`]):
         // after the records, as the sender writes them.
@@ -12235,6 +12415,11 @@ impl HostList {
         if let Err(e) = closed
             && !self.close_empty_after_failure(&e)
         {
+            if e.code() == windows::Win32::Foundation::E_OUTOFMEMORY {
+                fail(format_args!(
+                    "a host command list did not close ({e}): the PC ran out of memory (lower TEXTURE QUALITY in F1, close other programs, or make the page file larger)"
+                ));
+            }
             fail(format_args!(
                 "a host command list did not close ({e}): a command recorded into it was invalid"
             ));
@@ -14009,7 +14194,7 @@ impl HostList {
                 D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                 D3D12_RESOURCE_STATE_COPY_SOURCE,
             )]);
-            self.list.CopyBufferRegion(mapped, offset + 4, card, 4, 16);
+            { let _m = crate::marks::copy(&*self.list, "ours: card budget out"); self.list.CopyBufferRegion(mapped, offset + 4, card, 4, 16); }
             crate::barstat::rb(&self.list, &[transition(
                 card,
                 D3D12_RESOURCE_STATE_COPY_SOURCE,
@@ -14448,9 +14633,11 @@ impl HostList {
                     let _step = crate::timeline::span("a step of ours");
                     work();
                     // It wrote title memory, where is not known here: the
-                    // submission's one asking ends, later refreshes ask anew.
+                    // submission's one asking ends, later refreshes ask anew,
+                    // and the next sync of the heap's twin is not left out.
                     if matches!(step, Step::Run(_)) {
                         crate::watch::ask_once_end();
+                        crate::heap_twin::ours(0, usize::MAX);
                     }
                     #[cfg(feature = "diagnostics")]
                     {
@@ -15903,6 +16090,10 @@ impl Batch {
         }
         crate::port::copied(dst, src, len);
         copy_mapped(dst as *mut u8, src as *const u8, len, true);
+        // Into the graphics heap's twin too, if it holds the bytes.
+        if crate::heap_twin::contains(dst as u64, len as u64) {
+            crate::heap_twin::wrote_through(dst, len);
+        }
         crate::watch::wrote(dst, len);
         if send::own() {
             crate::shadow::send_copied(dst, len);
@@ -17331,7 +17522,7 @@ mod present_aside {
                 super::transition(&c.from, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_SOURCE),
                 super::transition(&back, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_DEST),
             ]);
-            c.list.CopyResource(&back, &c.from);
+            { let _m = crate::marks::copy(&*c.list, "ours: present copy in"); c.list.CopyResource(&back, &c.from); }
             c.list.ResourceBarrier(&[
                 super::transition(&c.from, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_PRESENT),
                 super::transition(&back, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT),
@@ -17690,6 +17881,20 @@ impl Presenter {
     ) {
         let mut showing = crate::timeline::span("the host's Present call");
         let called = crate::streamline::present_called(&presenting);
+        // With frame generation: the call is the sender's, in this present's
+        // place among what is published ([`present_sent`]); what follows it
+        // (`Presenter::shown`) is done there, when it has returned.
+        if presenting.is_some() && self.own.is_none() && !present_aside::on() && present_sent() {
+            SHOWN_SENT[0].fetch_add(1, Ordering::Relaxed);
+            publish(Published::Show(Box::new(Showing {
+                chain: self.swap_chain.clone(),
+                tearing: self.presents_tearing,
+                frame,
+                presenting,
+                called,
+            })));
+            return;
+        }
         let issued = Instant::now();
         // (The benchmark record times the host's Present call.)
         let call_began = crate::bench::get().map(|_| Instant::now());
@@ -17738,13 +17943,22 @@ impl Presenter {
                 tracing::info!("{line}");
             }
         }
-        self.pace.shown(Instant::now());
         showing.next("the frame meter");
+        self.shown(shown.0, retry, frame, call_us);
+        showing.end();
+    }
+
+    /// A present has returned with `code` (`retry`: what the second call
+    /// said, if the first was refused): the pace, the panel, the menu and
+    /// the frame meter count the frame. `frame` and `call_us`: the title
+    /// frame it showed and the microseconds the call took, for the benchmark
+    /// record.
+    fn shown(&mut self, code: i32, retry: Option<i32>, frame: u64, call_us: Option<u64>) {
+        self.pace.shown(Instant::now());
         self.panel.frame(self.meter.line_due());
         self.advisor.frame();
         self.menu.frame();
-        self.meter.frame(self.hwnd, shown.0, retry, frame, call_us);
-        showing.end();
+        self.meter.frame(self.hwnd, code, retry, frame, call_us);
     }
 }
 
@@ -17805,6 +18019,25 @@ fn frame_times_line(intervals: &mut Vec<f32>) {
         over(100.0)
     );
     intervals.clear();
+    exit_after_world();
+}
+
+/// `DARNER_EXIT_AFTER_WORLD_S=<n>` (a bench aid, off by default): the process
+/// ends `n` seconds after the world was first drawn (`crate::world_since`),
+/// so that an unattended run's capture can stop without anyone at the
+/// controls. Looked at with each frame-times line.
+fn exit_after_world() {
+    static AFTER_S: OnceLock<Option<u64>> = OnceLock::new();
+    let Some(after_s) = *AFTER_S.get_or_init(|| std::env::var("DARNER_EXIT_AFTER_WORLD_S").ok().and_then(|v| v.trim().parse().ok())) else {
+        return;
+    };
+    let Some(since) = crate::world_since() else { return };
+    if since.elapsed().as_secs() >= after_s {
+        tracing::info!(after_s, "ending the process {after_s} s after the world was first drawn (DARNER_EXIT_AFTER_WORLD_S)");
+        // (The log writer drains and flushes in this time.)
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        std::process::exit(0);
+    }
 }
 
 struct Meter {
@@ -18718,6 +18951,12 @@ impl Host {
             return None;
         };
         let (width, height) = (desc.Width as u32, desc.Height);
+        // A present published for the sender ([`present_sent`]) has returned
+        // before the swap chain is touched again, and before the presenter's
+        // lock is taken, which the sender takes after its call. (Whatever the
+        // switch says now: it may have been on when the last one was
+        // published. With nothing published this is one load of a flag.)
+        wait_sent();
         let mut presentation = self.presenter.lock().unwrap_or_else(|e| e.into_inner());
         let Presentation { presenter, retry } = &mut *presentation;
         if presenter.is_none() {
@@ -18969,7 +19208,7 @@ impl Host {
                     D3D12_RESOURCE_STATE_COPY_DEST,
                 ));
                 crate::barstat::rb(list, &pre);
-                list.CopyResource(&back, texture);
+                { let _m = crate::marks::copy(&*list, "ours: present placed"); list.CopyResource(&back, texture); }
             }
             // (`read_now`: asked once per frame; a `now` file landing between two asks
             // must not send a read-back of a list that was sent ahead.)
@@ -20417,7 +20656,7 @@ pub(crate) fn bind_defrag_counter(list: &ID3D12GraphicsCommandList) -> Option<u6
     if !counter.armed {
         // SAFETY: the list is open and records this before the dispatch that adds.
         unsafe {
-            list.CopyBufferRegion(&counter.gpu, 0, &counter.upload, 0, 16);
+            { let _m = crate::marks::copy(&*list, "ours: defrag counter"); list.CopyBufferRegion(&counter.gpu, 0, &counter.upload, 0, 16); }
             crate::barstat::rb(list, &[transition(
                 &counter.gpu,
                 D3D12_RESOURCE_STATE_COPY_DEST,
@@ -20489,7 +20728,7 @@ impl Host {
                 D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                 D3D12_RESOURCE_STATE_COPY_SOURCE,
             )]);
-            list.CopyBufferRegion(&counter.readback, 0, &counter.gpu, 0, 16);
+            { let _m = crate::marks::copy(&*list, "ours: defrag counter"); list.CopyBufferRegion(&counter.readback, 0, &counter.gpu, 0, 16); }
             list.Close().ok()?;
             self.queue.ExecuteCommandLists(&[Some(list.cast().ok()?)]);
             let fence: ID3D12Fence = self.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).ok()?;

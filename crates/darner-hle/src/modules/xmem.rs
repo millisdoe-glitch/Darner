@@ -406,6 +406,53 @@ fn address_range(flags: u64) -> (usize, usize) {
     (1 << 32, (1 << bits.min(TITLE_TOP_BITS as u64)) - 1)
 }
 
+/// `DARNER_HEAP_TWIN=1` with the build's heap known
+/// (`darner_gpu::heap_twin_wanted`): the title's graphics heap (one 32-bit
+/// reservation of 64 KiB pages, later split into five parts, each given
+/// physical pages) is plain private memory below 4 GiB that the kernel
+/// watches for writes, committed at once. The title's splits, joins and page
+/// mappings in it are answered without doing anything, and the physical
+/// pages it gives for it stay unused (`darner-gpu`'s `heap_twin` names the
+/// risks). Without the switch nothing here runs and the heap is reserved as
+/// always.
+///
+/// The heap's range, `[start, end)` (end 0: none).
+static PRIVATE_HEAP: [AtomicUsize; 2] = [AtomicUsize::new(0), AtomicUsize::new(0)];
+
+/// Whether `[at, at + len)` lies in the private heap ([`PRIVATE_HEAP`]).
+fn in_private_heap(at: usize, len: usize) -> bool {
+    let end = PRIVATE_HEAP[1].load(Ordering::Relaxed);
+    end != 0 && at >= PRIVATE_HEAP[0].load(Ordering::Relaxed) && at.saturating_add(len) <= end
+}
+
+/// [`PRIVATE_HEAP`]: the heap, `size` bytes below 4 GiB (`None`: refused,
+/// the heap is reserved as always).
+fn private_heap(size: usize) -> Option<usize> {
+    let mut requirements = MEM_ADDRESS_REQUIREMENTS {
+        LowestStartingAddress: 0x1_0000 as *mut c_void,
+        HighestEndingAddress: u32::MAX as usize as *mut c_void,
+        Alignment: 0,
+    };
+    let mut parameter = MEM_EXTENDED_PARAMETER::default();
+    parameter.Anonymous1._bitfield = MemExtendedParameterAddressRequirements as u64;
+    parameter.Anonymous2.Pointer = (&raw mut requirements).cast();
+    // SAFETY: a new allocation; the parameter points at `requirements`,
+    // which outlives the call.
+    let at = unsafe {
+        VirtualAlloc2(GetCurrentProcess(), std::ptr::null(), size, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE, &mut parameter, 1)
+    } as usize;
+    if at == 0 {
+        tracing::warn!(size, error = %std::io::Error::last_os_error(), "the title's graphics heap as private memory refused: reserved as always (DARNER_HEAP_TWIN)");
+        return None;
+    }
+    PRIVATE_HEAP[0].store(at, Ordering::Relaxed);
+    PRIVATE_HEAP[1].store(at + size, Ordering::Relaxed);
+    darner_gpu::title_memory_allocated(at, size);
+    darner_gpu::title_heap_private(at, size);
+    tracing::info!(at = format_args!("{at:#x}"), mb = size >> 20, "the title's graphics heap is private memory the kernel watches for writes (DARNER_HEAP_TWIN)");
+    Some(at)
+}
+
 pub extern "system" fn XMemVirtualAlloc(
     base: *mut c_void,
     size: usize,
@@ -416,6 +463,23 @@ pub extern "system" fn XMemVirtualAlloc(
     // Asked of addresses a lazy view shows: as if the view were mapped.
     if !base.is_null() {
         materialize_for(base as usize, size, Touch::TitleCall);
+    }
+    // The title's graphics heap as private memory ([`private_heap`]; only
+    // with `DARNER_HEAP_TWIN=1` and the build's heap known).
+    if base.is_null()
+        && flags & ADDRESS_32BIT != 0
+        && let Some((heap_kind, heap_size)) = darner_gpu::heap_twin_wanted()
+        && kind == heap_kind
+        && size == heap_size
+        && let Some(at) = private_heap(size)
+    {
+        note_protection(protect, kind, flags, at, size);
+        return at as *mut c_void;
+    }
+    // One of its parts made: already there (its protection is noted).
+    if !base.is_null() && kind & MEM_REPLACE_PLACEHOLDER != 0 && in_private_heap(base as usize, size) {
+        note_gpu_protection(base as usize, size, protect);
+        return base;
     }
     let (lowest, highest) = address_range(flags);
     let mut requirements = MEM_ADDRESS_REQUIREMENTS {
@@ -957,6 +1021,23 @@ fn page_file(dir: &Path) -> io::Result<File> {
     ))
 }
 
+/// Whether pagefile sections for physical pages are made with `SEC_COMMIT` on
+/// Windows too (`DARNER_XMEM_SEC_COMMIT=1`; off by default: `SEC_RESERVE`,
+/// each view committed as it is mapped).
+///
+/// The host opens only a `SEC_COMMIT` section whole as a heap
+/// (`OpenExistingHeapFromFileMapping`, `darner_gpu::title_memory_section_committed`):
+/// 0.2 ms for 256 MiB and no pages locked, where the view of ours opened from
+/// its address (`DARNER_INPLACE_VIEW`, `DARNER_PORT_CONSTANTS`) locks every page
+/// of the run into the PC's memory. The price: the whole section is charged to
+/// the commit limit when it is made, pages the title never maps as well. A
+/// section the system refuses so is made with `SEC_RESERVE`, as before.
+fn sec_commit() -> bool {
+    static ON: LazyLock<bool> =
+        LazyLock::new(|| std::env::var_os("DARNER_XMEM_SEC_COMMIT").is_some_and(|v| v == "1"));
+    *ON
+}
+
 /// Trace backing-section lifetimes without logging individual page mappings.
 fn trace_sections() -> bool {
     static ON: LazyLock<bool> =
@@ -1009,27 +1090,40 @@ impl Section {
         // Wine already implements a committed pagefile section as a sparse
         // file. On Windows, reserve pagefile-backed sections until mapped.
         // A real file mapping takes neither SEC_COMMIT nor SEC_RESERVE.
-        let flags = if backing.is_some() {
+        let mut flags = if backing.is_some() {
             0
-        } else if on_wine() {
+        } else if on_wine() || sec_commit() {
             SEC_COMMIT
         } else {
             SEC_RESERVE
         };
-        // SAFETY: an unnamed section of our file, or the system pagefile as
-        // before. The File remains owned by this Section on success.
-        let handle = unsafe {
-            CreateFileMappingW(
-                backing
-                    .as_ref()
-                    .map_or(INVALID_HANDLE_VALUE, AsRawHandle::as_raw_handle),
-                std::ptr::null(),
-                PAGE_READWRITE | flags,
-                (size as u64 >> 32) as u32,
-                size as u32,
-                std::ptr::null(),
-            )
+        let make = |flags: u32| {
+            // SAFETY: an unnamed section of our file, or the system pagefile as
+            // before. The File remains owned by this Section on success.
+            unsafe {
+                CreateFileMappingW(
+                    backing
+                        .as_ref()
+                        .map_or(INVALID_HANDLE_VALUE, AsRawHandle::as_raw_handle),
+                    std::ptr::null(),
+                    PAGE_READWRITE | flags,
+                    (size as u64 >> 32) as u32,
+                    size as u32,
+                    std::ptr::null(),
+                )
+            }
         };
+        let mut handle = make(flags);
+        // `DARNER_XMEM_SEC_COMMIT`: over the commit limit, reserved as before.
+        if handle.is_null() && flags == SEC_COMMIT && backing.is_none() && !on_wine() {
+            let error = io::Error::last_os_error();
+            static WARNED: AtomicUsize = AtomicUsize::new(0);
+            if WARNED.fetch_add(1, Ordering::Relaxed) < 8 {
+                tracing::warn!(bytes = size, %error, "a committed section of physical pages refused: reserved instead (DARNER_XMEM_SEC_COMMIT)");
+            }
+            flags = SEC_RESERVE;
+            handle = make(flags);
+        }
         if handle.is_null() {
             return Err(io::Error::last_os_error());
         }
@@ -1072,6 +1166,13 @@ impl Section {
     /// backing preserves GPU-visible bytes under Wine.
     fn native_gpu_importable(&self) -> bool {
         self.backing.is_none()
+    }
+
+    /// Made with `SEC_COMMIT` on Windows ([`sec_commit`]): the host may open
+    /// it whole as a heap. (Wine's committed sections are left out: whether
+    /// its layer opens one is not known.)
+    fn whole_committed(&self) -> bool {
+        !self.reserved && self.backing.is_none() && !on_wine()
     }
 
     fn commit_view(&self, base: usize, len: usize) -> bool {
@@ -1698,6 +1799,9 @@ pub extern "system" fn XMemAllocatePhysicalPages(
         size as u64,
         section.native_gpu_importable(),
     );
+    if section.whole_committed() {
+        darner_gpu::title_memory_section_committed(section.handle as usize);
+    }
     darner_gpu::procmem::section_made(size as u64);
     let mut table = page_table_mut();
     let Some(first) = table.take(n) else {
@@ -2332,6 +2436,11 @@ pub extern "system" fn XMemMapPhysicalPages(
 /// touched ([`lazy_views`], [`soft_views`]).
 fn map_pages(address: *mut c_void, n: usize, pages: *const usize, lazy: bool) -> *mut c_void {
     let base = address as usize;
+    // In the private graphics heap ([`private_heap`]): its memory stays, the
+    // physical pages the title gives for it stay unused.
+    if in_private_heap(base, n * PAGE) {
+        return address;
+    }
     // Read before any lock is taken: a fault in title memory may wait for
     // the mapping call that holds them.
     // SAFETY: the title passes `n` page numbers, or null.
@@ -2427,6 +2536,14 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
 ) -> BOOL {
     if addresses.is_null() {
         return 0;
+    }
+    // All in the private graphics heap ([`private_heap`]): nothing to map.
+    if PRIVATE_HEAP[1].load(Ordering::Relaxed) != 0 {
+        // SAFETY: the title passes `n` addresses.
+        let all = (0..n).all(|i| in_private_heap(unsafe { *addresses.add(i) } as usize, PAGE));
+        if all {
+            return 1;
+        }
     }
     lift_thread();
     if side_by_side() > 1 && n > 1 {
@@ -4420,6 +4537,11 @@ extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u
     // A lazy view there is a view to the title (whose calls on it then fail
     // as they did), not the placeholder the host has.
     materialize_for(address as usize, size, Touch::TitleCall);
+    // The title splitting or joining its graphics heap where it is private
+    // memory ([`private_heap`]): nothing to split.
+    if kind & (MEM_PRESERVE_PLACEHOLDER | MEM_COALESCE_PLACEHOLDERS) != 0 && in_private_heap(address as usize, size) {
+        return 1;
+    }
     // Splitting and joining placeholders changes nothing they show.
     if kind & (MEM_PRESERVE_PLACEHOLDER | MEM_COALESCE_PLACEHOLDERS) == 0 {
         darner_gpu::title_memory_freed(address as usize, size);

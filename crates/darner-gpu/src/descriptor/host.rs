@@ -621,7 +621,7 @@ fn make_neutral(kind: Neutral) -> Option<ID3D12Resource> {
                 Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
                 Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: sub },
             };
-            list.CopyTextureRegion(&to, 0, 0, 0, &source, None);
+            { let _m = crate::marks::copy(&*list, "ours: neutral texture"); list.CopyTextureRegion(&to, 0, 0, 0, &source, None); }
         }
         list.Close().ok()?;
         let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).ok()?;
@@ -7681,6 +7681,12 @@ fn fits(texture: &ID3D12Resource, mut format: Option<&mut DXGI_FORMAT>, unordere
     if view == 0 {
         return !typeless;
     }
+    // A host texture made castable to the view's format: the view keeps the
+    // format the title gave it (`DARNER_ALIAS_SHARE=1`,
+    // `crate::resource::alias_share`; never true with it off).
+    if view != own && crate::resource::castable_to(own, view, unordered) && crate::resource::is_castable(texture) {
+        return true;
+    }
     // A view of a target whose format the host refuses, in the title's
     // format: in the stand-in the host copy has.
     if view != own && crate::resource::target_format(view) == own {
@@ -7870,6 +7876,26 @@ fn make_twinned(
     let device = &host.device;
     match view {
         &View::Constant(address, size) => {
+            // `DARNER_CBV_ALIGN`: read in the graphics heap's twin, where the
+            // title wrote it (`crate::heap_twin`), at 256 bytes.
+            if crate::heap_twin::cbv_direct()
+                && address.is_multiple_of(256)
+                && let Some((buffer, gpu)) = crate::heap_twin::constants_at(address, u64::from(constant_bytes(size)))
+                && gpu.is_multiple_of(256)
+            {
+                let desc = D3D12_CONSTANT_BUFFER_VIEW_DESC {
+                    BufferLocation: gpu,
+                    SizeInBytes: constant_bytes(size),
+                };
+                // SAFETY: slots of our heap; the range lies in the twin.
+                unsafe {
+                    device.CreateConstantBufferView(Some(&desc), at);
+                    if let Some(twin) = twin {
+                        device.CreateConstantBufferView(Some(&desc), twin);
+                    }
+                }
+                return Some(Some(buffer));
+            }
             let shadow = crate::shadow::find(address, u64::from(size))?;
             let gpu = shadow.gpu(address);
             if let Some(twin) = twin.filter(|_| crate::port_cbv::on()) {
@@ -7939,6 +7965,12 @@ fn make_twinned(
                     }
                 }
                 let mut desc = desc.as_ref().map(srv_desc);
+                // The title's view without a description, of a texture whose
+                // host copy is another's castable one (`DARNER_ALIAS_SHARE`):
+                // the whole texture in this texture's format, not the copy's.
+                if desc.is_none() {
+                    desc = crate::resource::shared_whole_view(resource, texture);
+                }
                 if !fits(texture, desc.as_mut().map(|d| &mut d.Format), false) {
                     return None;
                 }

@@ -4,6 +4,8 @@ This repository was restarted with a single first commit on 2026-12-01. The code
 everyone below, who wrote the commits of the history before that, and of the projects named in
 the README's Credits section. Thank you.
 
+The graphics-heap twin, the 256-byte constant buffers and the conditional flag stores come from a contributor's performance fork (the "scarlett" branch, 2026-12-02).
+
 The name Darner was suggested by [u/Virtual_Spare_3037](https://www.reddit.com/user/Virtual_Spare_3037/).
 
 - 0x4e454f
@@ -94,6 +96,11 @@ The name Darner was suggested by [u/Virtual_Spare_3037](https://www.reddit.com/u
 - Czer0xx
 - Damokles2
 - danielibabet
+- Darner contributor
+- Darner performance research
+- darner-4060
+- darner-contributor
+- Darnerwillbeours222
 - Dathinel
 - David Palacios
 - Davide
@@ -208,6 +215,7 @@ The name Darner was suggested by [u/Virtual_Spare_3037](https://www.reddit.com/u
 - Keshav Bihani
 - kewb
 - Kikoarl
+- kkrlock
 - KoLolX3
 - kp
 - krofty
@@ -349,6 +357,7 @@ The name Darner was suggested by [u/Virtual_Spare_3037](https://www.reddit.com/u
 - Tex
 - TG0000
 - tharun-37
+- thatb1end
 - thatblend
 - Theconesfm
 - theOleksiyHoncharov
@@ -376,11 +385,6 @@ The name Darner was suggested by [u/Virtual_Spare_3037](https://www.reddit.com/u
 - Vanthys
 - Vax
 - VI Personal
-- Darner contributor
-- Darner performance research
-- darner-4060
-- darner-contributor
-- Darnerwillbeours222
 - vilanxVI
 - vilaris
 - viper-community
