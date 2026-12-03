@@ -1094,7 +1094,7 @@ pub(crate) fn retire_resource(object: ID3D12Resource) {
     let started = STARTED.load(Ordering::Acquire) + queued;
     if bury_lag() == 0 && started <= FINISHED.load(Ordering::Acquire) {
         RETIREMENTS[0].fetch_add(1, Ordering::Relaxed);
-        drop(object);
+        drop(place::reclaim_if_placed(object));
         return;
     }
     RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
@@ -1123,6 +1123,15 @@ struct BuryPool {
     ready: std::sync::Condvar,
 }
 
+fn drop_retired_batch(batch: Vec<(u64, Retired)>) {
+    for (_, item) in batch {
+        match item {
+            Retired::Resource(res) => drop(place::reclaim_if_placed(res)),
+            other => drop(other),
+        }
+    }
+}
+
 fn bury_pool() -> Option<&'static BuryPool> {
     static POOL: OnceLock<Option<&'static BuryPool>> = OnceLock::new();
     *POOL.get_or_init(|| {
@@ -1134,14 +1143,16 @@ fn bury_pool() -> Option<&'static BuryPool> {
             .name("darner-bury".into())
             .spawn(move || {
                 loop {
-                    let batch = {
+                    let Some(batch) = ({
                         let mut q = pool.queue.lock().unwrap_or_else(|e| e.into_inner());
                         while q.is_empty() {
                             q = pool.ready.wait(q).unwrap_or_else(|e| e.into_inner());
                         }
                         q.pop_front()
+                    }) else {
+                        continue;
                     };
-                    drop(batch);
+                    drop_retired_batch(batch);
                 }
             })
             .ok()
@@ -1185,7 +1196,7 @@ fn bury(finished: u64) {
     }
     let count = done.len();
     let drained = timing.map(|_| Instant::now());
-    drop(done);
+    drop_retired_batch(done);
     if let (Some(start), Some(lock_time), Some(drained)) = (timing, lock_time, drained) {
         let total = start.elapsed();
         if total >= Duration::from_millis(5) {

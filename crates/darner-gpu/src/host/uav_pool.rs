@@ -36,11 +36,18 @@ const UAV_SPARE_MOST: u64 = 256 << 20;
 const UAV_SPARE_LIMITED: u64 = 128 << 20;
 
 /// Largest single scratch UAV buffer rounded to a power of two and cached.
-const UAV_SPARE_MAX_ITEM: u64 = 16 << 20;
+pub(super) const UAV_SPARE_MAX_ITEM: u64 = 16 << 20;
 
 /// Warm floor retained under mild pressure or 10 s idle-watermark trims so
 /// steady-state command list churn does not fall back to `mapped()` stalls.
 const UAV_SPARE_WARM_FLOOR: u64 = 16 << 20;
+
+/// Compact hot floor retained under host pressure or >= 88% VRAM so 1 Hz trims
+/// do not destroy every cached 64 KiB buffer and stall every frame.
+const UAV_SPARE_HOT_FLOOR: u64 = 8 << 20;
+
+/// Minimal floor retained at >= 95% VRAM unless host commit is critical.
+const UAV_SPARE_CRITICAL_VRAM_FLOOR: u64 = 4 << 20;
 
 static UAV_SPARE: Mutex<Spare<ID3D12Resource>> = Mutex::new(Spare::new());
 
@@ -238,7 +245,7 @@ fn maybe_window_trim() {
             .is_ok()
     {
         let (vram_high, _) = high_vram_usage();
-        let floor = if vram_high { 0 } else { UAV_SPARE_WARM_FLOOR };
+        let floor = if vram_high { UAV_SPARE_HOT_FLOOR } else { UAV_SPARE_WARM_FLOOR };
         window_trim_uav_spare(floor);
     }
 }
@@ -262,29 +269,57 @@ pub(super) fn trim_uav_spare_to(max_bytes: u64) {
 
 /// Called when host memory is pressured (`trim_spare_chunks`).
 pub(super) fn trim_uav_spare_pressure() {
-    let floor = if crate::residency::critical_commit() || !keeps_under_pressure() {
+    let floor = if crate::residency::critical_commit() {
         0
+    } else if !keeps_under_pressure() {
+        UAV_SPARE_HOT_FLOOR
     } else {
         UAV_SPARE_WARM_FLOOR
     };
     trim_uav_spare_to(floor);
 }
 
+/// Decides how [`sweep_uav_spare`] trims: `Some((true, floor))` for an immediate
+/// `trim_to(floor)`, `Some((false, floor))` for a 10 s low-water `trim_above`,
+/// or `None` for idle window trimming. Only `critical_commit` drops the floor to
+/// zero so high-VRAM cards (6 GB) do not thrash `MakeResident`+`Map` every second.
+fn sweep_policy(
+    critical_commit: bool,
+    pressured: bool,
+    keeps_pressure: bool,
+    vram_high: bool,
+    vram_critical: bool,
+) -> Option<(bool, u64)> {
+    if critical_commit {
+        Some((true, 0))
+    } else if vram_critical {
+        Some((true, UAV_SPARE_CRITICAL_VRAM_FLOOR))
+    } else if pressured || vram_high {
+        let floor = if vram_high || !keeps_pressure {
+            UAV_SPARE_HOT_FLOOR
+        } else {
+            UAV_SPARE_WARM_FLOOR
+        };
+        Some((false, floor))
+    } else {
+        None
+    }
+}
+
 /// Once-per-second sweep hook (`Host::sweep`): trims on VRAM or host pressure
 /// and advances the 10-second idle-watermark window when `allocator_trim` is on.
 pub(super) fn sweep_uav_spare() {
     let (vram_high, vram_critical) = high_vram_usage();
-    if crate::residency::critical_commit() || vram_critical {
-        trim_uav_spare_to(0);
-    } else if crate::residency::pressured() || vram_high {
-        let floor = if vram_high || !keeps_under_pressure() {
-            0
-        } else {
-            UAV_SPARE_WARM_FLOOR
-        };
-        window_trim_uav_spare(floor);
-    } else {
-        maybe_window_trim();
+    match sweep_policy(
+        crate::residency::critical_commit(),
+        crate::residency::pressured(),
+        keeps_under_pressure(),
+        vram_high,
+        vram_critical,
+    ) {
+        Some((true, floor)) => trim_uav_spare_to(floor),
+        Some((false, floor)) => window_trim_uav_spare(floor),
+        None => maybe_window_trim(),
     }
 }
 
@@ -365,6 +400,24 @@ mod tests {
         let rest = spare.trim_to(0);
         assert_eq!(rest.iter().map(|(id, _)| *id).collect::<Vec<_>>(), vec![5, 6]);
         assert_eq!(spare.bytes, 0);
+    }
+
+    #[test]
+    fn sweep_policy_retains_small_warm_floor_under_vram_pressure() {
+        assert_eq!(sweep_policy(true, true, false, true, true), Some((true, 0)));
+        assert_eq!(
+            sweep_policy(false, true, false, true, true),
+            Some((true, UAV_SPARE_CRITICAL_VRAM_FLOOR))
+        );
+        assert_eq!(
+            sweep_policy(false, true, false, true, false),
+            Some((false, UAV_SPARE_HOT_FLOOR))
+        );
+        assert_eq!(
+            sweep_policy(false, true, true, false, false),
+            Some((false, UAV_SPARE_WARM_FLOOR))
+        );
+        assert_eq!(sweep_policy(false, false, true, false, false), None);
     }
 
     fn spare_has(raw: usize, size: u64) -> bool {

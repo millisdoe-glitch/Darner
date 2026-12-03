@@ -78,9 +78,11 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
     for textures in [&TEXTURES, &SMALL] {
         reclaim_outside_lock(textures, tick, texture_limit);
     }
-    // The parked pools are the PC's memory: one empty block each at most.
+    // The parked pools are the PC's memory: one empty block each at most,
+    // or none when trimming or under PC memory pressure.
+    let park_limit = if trim_on() || pressure || host_low { 0 } else { PARK_SPARE };
     for parked in [&PARKED, &PARKED_SMALL] {
-        reclaim_outside_lock(parked, tick, PARK_SPARE);
+        reclaim_outside_lock(parked, tick, park_limit);
     }
     reclaim_outside_lock(&STAGING, tick, trimmed(staging_limit, &STAGING, tick));
     for buffers in [&UPLOADS, &SHARED] {
@@ -1075,13 +1077,13 @@ pub(crate) fn park_target_with(budget: u64, limit_mb: Option<u64>, given_mb: Opt
     .max(1024 << 20)
 }
 
-/// Returns the texture-park budget share (`<= 90`), defaulting to 72% on
+/// Returns the texture-park budget share (`<= 90`), defaulting to 64% on
 /// `<= 6.5 GiB` VRAM budgets when no explicit park reserve or percent was given
-/// so initial texture placement leaves room for late render targets and copies.
+/// so VRAM texture blocks leave headroom for late render targets, twins, and copies.
 fn park_percent_for_budget(budget: u64, explicit_percent: Option<u64>, explicit_less: bool) -> u64 {
     match explicit_percent {
         Some(p) => p,
-        None if !explicit_less && budget > 0 && budget <= LOW_VRAM_BUDGET => 72,
+        None if !explicit_less && budget > 0 && budget <= LOW_VRAM_BUDGET => 64,
         None => 90,
     }
 }
@@ -1316,8 +1318,15 @@ pub(crate) fn park_has_room(shared_budget: u64, shared_used: u64, critical: bool
     !critical && (shared_budget == 0 || shared_used.saturating_add(BLOCK) <= shared_budget / 100 * 85)
 }
 
+/// Block size for parked textures in PC memory: 16 MiB (`TRIM_BLOCK`) when
+/// pool trimming is active for textures up to 8 MiB so a few lingering parked
+/// textures do not pin 64 MiB blocks of shared/system RAM.
+fn park_block_for(len: u64, trim: bool) -> u64 {
+    if trim && len <= TRIM_BLOCK / 2 { TRIM_BLOCK } else { BLOCK }
+}
+
 /// A block of the PC's memory for parked textures ([`park_on`]).
-fn parked_heap(device: &ID3D12Device) -> Option<ID3D12Heap> {
+fn parked_heap(device: &ID3D12Device, size: u64) -> Option<ID3D12Heap> {
     let (budget, used) = (PC_SHARED[0].load(Ordering::Relaxed), PC_SHARED[1].load(Ordering::Relaxed));
     if !park_has_room(budget, used, crate::residency::critical_commit()) {
         let n = PARK_REFUSED.fetch_add(1, Ordering::Relaxed) + 1;
@@ -1332,7 +1341,7 @@ fn parked_heap(device: &ID3D12Device) -> Option<ID3D12Heap> {
         return None;
     }
     let desc = D3D12_HEAP_DESC {
-        SizeInBytes: BLOCK,
+        SizeInBytes: size,
         Properties: parked_properties(),
         Alignment: 0,
         Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES | crate::host::fresh(1),
@@ -1446,6 +1455,7 @@ enum BlockGrowth<B> {
 ///
 /// Two threads that both find no room may each make a block; the second
 /// is a block made ahead, or a spare that [`Pool::reclaim`] lets go.
+#[cfg(test)]
 fn take_from<B: Clone + 'static>(
     pool: &'static Mutex<Pool<B>>,
     len: u64,
@@ -2331,7 +2341,13 @@ pub(crate) unsafe fn texture(
         }
         None if parked => {
             let pool = parked_pool_for(align, small_apart());
-            (pool, take_from(pool, len, align, park_ripe, || parked_heap(device))?)
+            let block_bytes = park_block_for(len, trim_on());
+            (
+                pool,
+                take_from_with_growth(pool, len, align, park_ripe, || {
+                    BlockGrowth::Attempted(parked_heap(device, block_bytes).map(|heap| (heap, block_bytes)))
+                })?,
+            )
         }
         None => return None,
     };
@@ -2681,10 +2697,13 @@ mod tests {
         assert_eq!(park_target_with(10_800 * MB, None, None, 100), 10_800 * MB / 100 * 90);
         assert_eq!(park_target_with(10_800 * MB, Some(8192), None, 80), (8192 * 80 / 100) * MB);
         // <= 6.5 GiB VRAM leaves late render target/copy headroom automatically unless overridden.
-        assert_eq!(park_percent_for_budget(5_226 * MB, None, false), 72);
+        assert_eq!(park_percent_for_budget(5_226 * MB, None, false), 64);
         assert_eq!(park_percent_for_budget(5_226 * MB, Some(80), false), 80);
         assert_eq!(park_percent_for_budget(5_226 * MB, None, true), 90);
         assert_eq!(park_percent_for_budget(10_800 * MB, None, false), 90);
+        assert_eq!(park_block_for(4 * MB, true), TRIM_BLOCK);
+        assert_eq!(park_block_for(12 * MB, true), BLOCK);
+        assert_eq!(park_block_for(4 * MB, false), BLOCK);
     }
 
     #[test]
@@ -3902,10 +3921,13 @@ mod tests {
     #[test]
     fn a_parked_block_takes_a_texture_of_the_cards_layout() {
         let Some(host) = crate::host::host() else { return };
-        let Some(heap) = parked_heap(&host.device) else { panic!("no parked block") };
+        let Some(heap) = parked_heap(&host.device, BLOCK) else { panic!("no parked block") };
+        let Some(small_heap) = parked_heap(&host.device, TRIM_BLOCK) else { panic!("no 16 MiB parked block") };
         // SAFETY: a plain query.
         let desc = unsafe { heap.GetDesc() };
         assert_eq!(desc.Properties.MemoryPoolPreference, D3D12_MEMORY_POOL_L0);
+        let small_desc = unsafe { small_heap.GetDesc() };
+        assert_eq!((small_desc.SizeInBytes, small_desc.Properties.MemoryPoolPreference), (TRIM_BLOCK, D3D12_MEMORY_POOL_L0));
         let mut tex = square(256);
         tex.MipLevels = 9;
         // SAFETY: plain queries and creation in our block.

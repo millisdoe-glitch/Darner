@@ -867,12 +867,32 @@ impl HostList {
     }
 }
 
+const PLACED_UAV_TAG: windows::core::GUID = windows::core::GUID::from_u128(0xd4e2a001_7b8c_4a12_9e3d_001122334455);
+
+/// Recycles a retired placed-constant buffer back into [`uav_pool::give_uavs`]
+/// once the last external (`HostHeap`) reference has been dropped through `bury`,
+/// returning `None` if recycled or `Some(res)` to drop normally.
+pub(super) fn reclaim_if_placed(res: ID3D12Resource) -> Option<ID3D12Resource> {
+    if !uav_pool::uav_pool() || references(&res) != 1 {
+        return Some(res);
+    }
+    let mut cap: u64 = 0;
+    let mut size = size_of::<u64>() as u32;
+    // SAFETY: plain private-data query on a live COM resource owned uniquely (`ref == 1`).
+    let ok = unsafe { res.GetPrivateData(&PLACED_UAV_TAG, &mut size, Some(std::ptr::from_mut(&mut cap).cast())) }.is_ok();
+    if !ok || size != size_of::<u64>() as u32 || cap == 0 || cap > uav_pool::UAV_SPARE_MAX_ITEM {
+        return Some(res);
+    }
+    // Clear tag before reuse so non-placed callers do not get re-tagged or recycled unexpectedly.
+    let _ = unsafe { res.SetPrivateData(&PLACED_UAV_TAG, 0, None) };
+    uav_pool::give_uavs(vec![(res, cap)]);
+    None
+}
+
 /// The buffers of placed constants of a list that was reset (its submissions
 /// have run, or [`uav_pool::retire_uavs`] waits for them): back to the card's
-/// scratch pool if nothing else holds them, else let go as before. A
-/// descriptor slot that showed the constants holds its buffer until the slot
-/// is written again (`HostHeap::keep_ref`): such a one is not given to
-/// another list while the slot may still be read.
+/// scratch pool if nothing else holds them, else tagged so [`reclaim_if_placed`]
+/// returns them once the last descriptor slot drops its reference via `bury`.
 pub(super) fn placed_back(done: Vec<(ID3D12Resource, u64)>) {
     if done.is_empty() {
         return;
@@ -881,6 +901,15 @@ pub(super) fn placed_back(done: Vec<(ID3D12Resource, u64)>) {
     PLACED_POOL[0].fetch_add(free.len() as u64, Ordering::Relaxed);
     PLACED_POOL[1].fetch_add(held.len() as u64, Ordering::Relaxed);
     uav_pool::retire_uavs(free);
+    if uav_pool::uav_pool() {
+        for (b, cap) in &held {
+            if *cap > 0 && *cap <= uav_pool::UAV_SPARE_MAX_ITEM {
+                // SAFETY: `HostList::placed_common` transitioned `b` back to COMMON and
+                // its submission finished; `held` holds a live COM ref until `drop(held)`.
+                let _ = unsafe { b.SetPrivateData(&PLACED_UAV_TAG, size_of::<u64>() as u32, Some(std::ptr::from_ref(cap).cast())) };
+            }
+        }
+    }
     drop(held);
 }
 
@@ -1095,7 +1124,13 @@ mod tests {
         }
         assert!(super::uav_pool::spare_holds(freed_raw, BUCKET), "the one nothing holds is back in the pool");
         assert!(!super::uav_pool::spare_holds(held_raw, BUCKET), "the one a slot holds is not");
-        drop(held);
+        super::retire_resource(held);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !super::uav_pool::spare_holds(held_raw, BUCKET) && std::time::Instant::now() < deadline {
+            super::bury(super::STARTED.load(Ordering::Acquire) + super::bury_lag());
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert!(super::uav_pool::spare_holds(held_raw, BUCKET), "reclaimed once the slot retires it");
         crate::shadow::unregister(0x501a_ce02, base as u64);
         // SAFETY: `base` was allocated with `VirtualAlloc` and `list` has finished.
         unsafe {
