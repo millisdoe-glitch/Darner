@@ -1077,22 +1077,36 @@ pub(crate) fn park_target_with(budget: u64, limit_mb: Option<u64>, given_mb: Opt
     .max(1024 << 20)
 }
 
-/// Returns the texture-park budget share (`<= 90`), defaulting to 64% on
-/// `<= 6.5 GiB` VRAM budgets when no explicit park reserve or percent was given
-/// so VRAM texture blocks leave headroom for late render targets, twins, and copies.
-fn park_percent_for_budget(budget: u64, explicit_percent: Option<u64>, explicit_less: bool) -> u64 {
-    match explicit_percent {
-        Some(p) => p,
-        None if !explicit_less && budget > 0 && budget <= LOW_VRAM_BUDGET => 64,
-        None => 90,
+/// Computes the texture-park card target in bytes.
+///
+/// On `<= 6.5 GiB` VRAM adapters (`LOW_VRAM_BUDGET`) when neither
+/// `DARNER_TEX_PARK_CARD_MB` nor `DARNER_TEX_PARK_PERCENT` is explicitly set,
+/// uses `60%` (when a frame-generation reserve like `DARNER_TEX_PARK_LESS_MB`
+/// is set) or `64%` of budget/limit without subtracting the 1440p desktop
+/// `2300 MB` constant (`5226 * 80% - 2300 = 1880 MB` starved VRAM to 4 texture
+/// blocks and dumped `24k+` textures across PCIe into System RAM).
+fn park_target_for(
+    budget: u64,
+    limit_mb: Option<u64>,
+    given_mb: Option<u64>,
+    park_percent: Option<u64>,
+    room_percent: Option<u64>,
+    less_bytes: u64,
+) -> u64 {
+    let low_vram = budget > 0 && budget <= LOW_VRAM_BUDGET;
+    if low_vram && given_mb.is_none() && park_percent.is_none() {
+        let percent = if less_bytes > 0 { 60 } else { 64 };
+        return park_target_with(budget, limit_mb, None, percent);
     }
+    let percent = park_percent.or(room_percent).unwrap_or(90);
+    park_target_less_kept(park_target_with(budget, limit_mb, given_mb, percent), less_bytes)
 }
 
 /// The card's use (DXGI's figure) over which no texture block is made on it
 /// with [`park_on`] ([`park_target_of`]; `DARNER_TEX_PARK_CARD_MB` sets it).
 pub(crate) fn park_card_target() -> u64 {
-    static SET: std::sync::OnceLock<(Option<u64>, Option<u64>, Option<u64>, bool)> = std::sync::OnceLock::new();
-    let &(limit, given, percent_env, less_env) = SET.get_or_init(|| {
+    static SET: std::sync::OnceLock<(Option<u64>, Option<u64>, Option<u64>, Option<u64>)> = std::sync::OnceLock::new();
+    let &(limit, given, park_percent, room_percent) = SET.get_or_init(|| {
         let mb = |name: &str| std::env::var(name).ok().and_then(|v| v.trim().parse::<u64>().ok()).filter(|mb| *mb > 0);
         // `DARNER_TEX_PARK_PERCENT`: the park's own share, under the queue's
         // (`DARNER_TEXTURE_ROOM_PERCENT`). Textures are placed while the world loads, before
@@ -1101,18 +1115,18 @@ pub(crate) fn park_card_target() -> u64 {
         // with frame generation on from the start the launcher sets it lower, so that the
         // card is not past its budget once they have (frame generation then answered "out
         // of VRAM" and showed no frame).
-        let percent_env = mb("DARNER_TEX_PARK_PERCENT").or_else(|| mb("DARNER_TEXTURE_ROOM_PERCENT"));
+        let park_percent = mb("DARNER_TEX_PARK_PERCENT");
+        let room_percent = mb("DARNER_TEXTURE_ROOM_PERCENT");
         let less_mb = mb("DARNER_TEX_PARK_LESS_MB");
         PARK_LESS.store(less_mb.unwrap_or(0) << 20, Ordering::Relaxed);
-        (mb("DARNER_VRAM_BUDGET_MB"), mb("DARNER_TEX_PARK_CARD_MB"), percent_env, less_mb.is_some())
+        (mb("DARNER_VRAM_BUDGET_MB"), mb("DARNER_TEX_PARK_CARD_MB"), park_percent, room_percent)
     });
     // `DARNER_TEX_PARK_LESS_MB`: what comes onto the card after the textures placed while
     // the world loads, taken off as megabytes. It is the same on every card (render targets,
     // copies of title buffers and frame generation came to 2.3 GB at 1440p), so a share of
     // the budget left a 12 GB card too little and a 16 GB card more than it needed.
     let budget = CARD_BUDGET.load(Ordering::Relaxed);
-    let percent = park_percent_for_budget(budget, percent_env, less_env);
-    park_target_less_kept(park_target_with(budget, limit, given, percent), PARK_LESS.load(Ordering::Relaxed))
+    park_target_for(budget, limit, given, park_percent, room_percent, PARK_LESS.load(Ordering::Relaxed))
 }
 
 /// `DARNER_TEX_PARK_LESS_MB`, in bytes ([`park_card_target`]).
@@ -1246,21 +1260,24 @@ pub(crate) fn parked_now() -> [u64; 2] {
     [n(PARK_MADE).saturating_sub(n(PARK_GONE)), n(PARK_MADE_BYTES).saturating_sub(n(PARK_GONE_BYTES))]
 }
 
-/// The parked pools' blocks and the bytes free in them; the card's texture
-/// blocks and the bytes free in them. For the park's line.
-pub(crate) fn park_blocks() -> [u64; 4] {
+/// The parked pools' blocks, allocated bytes, and free bytes; the card's
+/// texture blocks, allocated bytes, and free bytes. For the park's line.
+pub(crate) fn park_blocks() -> [u64; 6] {
     let figures = |pools: [&'static Mutex<Pool<ID3D12Heap>>; 2]| {
-        let mut out = [0u64; 2];
+        let mut out = [0u64; 3];
         for pool in pools {
             let p = lock(pool);
-            out[0] += p.blocks.iter().flatten().count() as u64;
-            out[1] += p.free_bytes;
+            for block in p.blocks.iter().flatten() {
+                out[0] += 1;
+                out[1] += block.size;
+            }
+            out[2] += p.free_bytes;
         }
         out
     };
-    let [pb, pf] = figures([&PARKED, &PARKED_SMALL]);
-    let [cb, cf] = figures([&TEXTURES, &SMALL]);
-    [pb, pf, cb, cf]
+    let [pb, pbytes, pf] = figures([&PARKED, &PARKED_SMALL]);
+    let [cb, cbytes, cf] = figures([&TEXTURES, &SMALL]);
+    [pb, pbytes, pf, cb, cbytes, cf]
 }
 
 /// A block of the card's memory for textures (`None`: refused, said).
@@ -2609,7 +2626,7 @@ pub(crate) fn park_report(frame: u64, memory: Option<[u64; 4]>) {
     let [made, made_bytes, refused, hole, admitted, not_parkable, pass_full, small, blocks_made, out_n, out_bytes, back_n, back_bytes, early_moved, early_other, deferred, flipped, card_refused, held, hole_shut, through] =
         grew;
     let [parked, parked_bytes] = parked_now();
-    let [park_blocks, park_free, card_blocks, card_free] = park_blocks();
+    let [park_blocks, park_bytes, park_free, card_blocks, card_bytes, card_free] = park_blocks();
     let mb = |b: u64| b >> 20;
     let (budget, used) = memory.map_or((0, 0), |[b, u, ..]| (b, u));
     tracing::info!(
@@ -2625,12 +2642,12 @@ pub(crate) fn park_report(frame: u64, memory: Option<[u64; 4]>) {
         mb(budget),
         mb(park_card_target()),
         card_blocks,
-        mb(card_blocks * BLOCK),
+        mb(card_bytes),
         mb(card_free),
         parked,
         mb(parked_bytes),
         park_blocks,
-        mb(park_blocks * BLOCK),
+        mb(park_bytes),
         mb(park_free),
         admitted,
         not_parkable,
@@ -2696,11 +2713,16 @@ mod tests {
         assert_eq!(park_target_with(10_800 * MB, None, None, 80), 10_800 * MB / 100 * 80);
         assert_eq!(park_target_with(10_800 * MB, None, None, 100), 10_800 * MB / 100 * 90);
         assert_eq!(park_target_with(10_800 * MB, Some(8192), None, 80), (8192 * 80 / 100) * MB);
-        // <= 6.5 GiB VRAM leaves late render target/copy headroom automatically unless overridden.
-        assert_eq!(park_percent_for_budget(5_226 * MB, None, false), 64);
-        assert_eq!(park_percent_for_budget(5_226 * MB, Some(80), false), 80);
-        assert_eq!(park_percent_for_budget(5_226 * MB, None, true), 90);
-        assert_eq!(park_percent_for_budget(10_800 * MB, None, false), 90);
+        // <= 6.5 GiB VRAM ignores launcher room% + 2300 MB constant so GPU textures aren't starved
+        // down to ~256 MB while keeping headroom for RTs and FSR 3; explicit park overrides still win.
+        assert_eq!(park_target_for(5_226 * MB, None, None, None, Some(80), 2_300 * MB), 5_226 * MB / 100 * 60);
+        assert_eq!(park_target_for(5_226 * MB, None, None, None, Some(86), 0), 5_226 * MB / 100 * 64);
+        assert_eq!(park_target_for(5_226 * MB, Some(4_096), None, None, Some(80), 2_300 * MB), (4_096 * 60 / 100) * MB);
+        assert_eq!(park_target_for(5_226 * MB, None, None, Some(70), Some(80), 500 * MB), 5_226 * MB / 100 * 70 - 500 * MB);
+        assert_eq!(park_target_for(5_226 * MB, None, Some(3_400), None, Some(80), 0), 3_400 * MB);
+        // >= 8 GiB / 12 GiB cards preserve upstream room_percent - DARNER_TEX_PARK_LESS_MB behavior.
+        assert_eq!(park_target_for(10_800 * MB, None, None, None, Some(80), 2_300 * MB), 10_800 * MB / 100 * 80 - 2_300 * MB);
+        assert_eq!(park_target_for(10_800 * MB, None, None, None, None, 0), 10_800 * MB / 100 * 90);
         assert_eq!(park_block_for(4 * MB, true), TRIM_BLOCK);
         assert_eq!(park_block_for(12 * MB, true), BLOCK);
         assert_eq!(park_block_for(4 * MB, false), BLOCK);

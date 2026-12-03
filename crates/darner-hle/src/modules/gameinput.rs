@@ -2099,6 +2099,166 @@ static CAPTURED: AtomicBool = AtomicBool::new(false);
 static SWALLOW_LMB: AtomicBool = AtomicBool::new(false);
 static SWALLOW_RMB: AtomicBool = AtomicBool::new(false);
 static SWALLOW_MMB: AtomicBool = AtomicBool::new(false);
+static GAMEPLAY_LMB_CLICKS: AtomicU32 = AtomicU32::new(0);
+static GAMEPLAY_RMB_CLICKS: AtomicU32 = AtomicU32::new(0);
+static GAMEPLAY_MMB_CLICKS: AtomicU32 = AtomicU32::new(0);
+
+const GAMEPLAY_CLICK_MAX_HOLD_US: u64 = 300_000;
+const GAMEPLAY_CLICK_GAP_MAX_US: u64 = 120_000;
+const GAMEPLAY_CLICK_QUEUE_MAX: u8 = 4;
+
+/// Ensures gameplay mouse clicks (`LMB` -> `RT`, `RMB` -> `LT`, `MMB` -> `RS`)
+/// are held until the title reads at least one gamepad snapshot containing them,
+/// preventing short clicks from vanishing between 8 ms polls at low FPS.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct GameplayButtonLatch {
+    prev_phys: bool,
+    unmatched_rising: bool,
+    hold_since_us: Option<u64>,
+    delivered: bool,
+    queued: u8,
+    gap_since_us: Option<u64>,
+}
+
+impl GameplayButtonLatch {
+    fn reset(&mut self, phys_down: bool) {
+        self.prev_phys = phys_down;
+        self.unmatched_rising = false;
+        self.hold_since_us = None;
+        self.delivered = false;
+        self.queued = 0;
+        self.gap_since_us = None;
+    }
+
+    fn step(
+        &mut self,
+        phys_down: bool,
+        swallowed: bool,
+        click_events: u32,
+        now_us: u64,
+        delivered_ts: u64,
+    ) -> bool {
+        if swallowed {
+            self.reset(phys_down);
+            return false;
+        }
+        let rising = phys_down && !self.prev_phys;
+        self.prev_phys = phys_down;
+
+        let mut events = click_events.min(u32::from(GAMEPLAY_CLICK_QUEUE_MAX)) as u8;
+        if events > 0 && self.unmatched_rising {
+            events -= 1;
+            self.unmatched_rising = false;
+        }
+        let synthetic_rising = rising && click_events == 0;
+        if synthetic_rising {
+            events = events.saturating_add(1);
+            if self.hold_since_us.is_none() && self.gap_since_us.is_none() {
+                self.unmatched_rising = true;
+            }
+        }
+        if events > 0 {
+            if self.hold_since_us.is_none() && self.gap_since_us.is_none() {
+                self.hold_since_us = Some(now_us);
+                self.delivered = false;
+                events -= 1;
+            }
+            if events > 0 {
+                self.queued = self.queued.saturating_add(events).min(GAMEPLAY_CLICK_QUEUE_MAX);
+            }
+        }
+
+        if let Some(gap_start) = self.gap_since_us {
+            if delivered_ts >= gap_start
+                || now_us.saturating_sub(gap_start) >= GAMEPLAY_CLICK_GAP_MAX_US
+            {
+                self.gap_since_us = None;
+            } else {
+                return false;
+            }
+        }
+
+        if self.hold_since_us.is_none() {
+            if self.queued > 0 {
+                self.queued -= 1;
+                self.hold_since_us = Some(now_us);
+                self.delivered = false;
+            } else if phys_down {
+                self.hold_since_us = Some(now_us);
+                self.delivered = false;
+            }
+        }
+
+        if let Some(start_us) = self.hold_since_us {
+            if delivered_ts >= start_us {
+                self.delivered = true;
+            }
+            if phys_down {
+                return true;
+            }
+            if !self.delivered && now_us.saturating_sub(start_us) < GAMEPLAY_CLICK_MAX_HOLD_US {
+                return true;
+            }
+            self.hold_since_us = None;
+            self.delivered = false;
+            self.unmatched_rising = false;
+            if self.queued > 0 {
+                self.gap_since_us = Some(now_us);
+            }
+        }
+
+        false
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct GameplayClicks {
+    lmb: GameplayButtonLatch,
+    rmb: GameplayButtonLatch,
+    mmb: GameplayButtonLatch,
+}
+
+impl GameplayClicks {
+    fn reset(&mut self) {
+        self.lmb.reset(false);
+        self.rmb.reset(false);
+        self.mmb.reset(false);
+    }
+}
+
+static GAMEPLAY_CLICKS: Mutex<GameplayClicks> = Mutex::new(GameplayClicks {
+    lmb: GameplayButtonLatch {
+        prev_phys: false,
+        unmatched_rising: false,
+        hold_since_us: None,
+        delivered: false,
+        queued: 0,
+        gap_since_us: None,
+    },
+    rmb: GameplayButtonLatch {
+        prev_phys: false,
+        unmatched_rising: false,
+        hold_since_us: None,
+        delivered: false,
+        queued: 0,
+        gap_since_us: None,
+    },
+    mmb: GameplayButtonLatch {
+        prev_phys: false,
+        unmatched_rising: false,
+        hold_since_us: None,
+        delivered: false,
+        queued: 0,
+        gap_since_us: None,
+    },
+});
+
+fn clear_gameplay_clicks() {
+    GAMEPLAY_LMB_CLICKS.store(0, Ordering::Relaxed);
+    GAMEPLAY_RMB_CLICKS.store(0, Ordering::Relaxed);
+    GAMEPLAY_MMB_CLICKS.store(0, Ordering::Relaxed);
+    lock(&GAMEPLAY_CLICKS).reset();
+}
 #[cfg(windows)]
 static GAME_HWND: AtomicUsize = AtomicUsize::new(0);
 static RAW_DX: AtomicI32 = AtomicI32::new(0);
@@ -3321,6 +3481,9 @@ pub fn on_ui_rbutton_down(
 ) {
     let mode = current_ui_mode();
     if mode == UiMode::None {
+        if mouse_captured() && !crate::mousehook::is_menu_or_paused() {
+            GAMEPLAY_RMB_CLICKS.fetch_add(1, Ordering::Relaxed);
+        }
         return;
     }
     if mode == UiMode::Map {
@@ -3340,6 +3503,9 @@ pub fn on_ui_mbutton_down(
 ) {
     let mode = current_ui_mode();
     if mode != UiMode::Map {
+        if mode == UiMode::None && mouse_captured() && !crate::mousehook::is_menu_or_paused() {
+            GAMEPLAY_MMB_CLICKS.fetch_add(1, Ordering::Relaxed);
+        }
         return;
     }
     MAP_MOUSE_CURSOR_ACTIVE.store(true, Ordering::Relaxed);
@@ -3410,6 +3576,7 @@ pub fn apply_effective_capture(
         SWALLOW_RMB.store(false, Ordering::Relaxed);
         SWALLOW_MMB.store(false, Ordering::Relaxed);
         *lock(&WHEEL_STATE) = WheelState::default();
+        clear_gameplay_clicks();
         lock(&UI_STATE).reset();
         // SAFETY: releases desktop cursor clip immediately.
         unsafe { ClipCursor(std::ptr::null()) };
@@ -3450,6 +3617,7 @@ pub fn on_client_lbutton_down(
         apply_effective_capture(hwnd, true, true);
         return true;
     }
+    GAMEPLAY_LMB_CLICKS.fetch_add(1, Ordering::Relaxed);
     false
 }
 
@@ -3477,6 +3645,7 @@ pub fn on_window_unfocused(destroyed_hwnd: windows_sys::Win32::Foundation::HWND)
     }
     MAP_MOUSE_CURSOR_ACTIVE.store(false, Ordering::Relaxed);
     clear_map_inputs();
+    clear_gameplay_clicks();
     lock(&UI_STATE).reset();
     apply_effective_capture(std::ptr::null_mut(), false, false);
 }
@@ -3883,12 +4052,14 @@ mod host {
             match mode {
                 super::InputMode::F1Menu | super::InputMode::Idle => {
                     super::clear_map_inputs();
+                    super::clear_gameplay_clicks();
                     PadOverlay {
                         seat,
                         ..Default::default()
                     }
                 }
                 super::InputMode::Map => {
+                    super::clear_gameplay_clicks();
                     let mut pad = ui_pad;
                     if !crate::mousehook::map_drag_hook_active() {
                         let (dx, dy) = super::take_map_drag_delta();
@@ -3909,6 +4080,7 @@ mod host {
                 }
                 super::InputMode::Menu => {
                     super::clear_map_inputs();
+                    super::clear_gameplay_clicks();
                     PadOverlay {
                         pad: ui_pad,
                         seat,
@@ -3926,9 +4098,22 @@ mod host {
                     if !phys_mmb {
                         super::SWALLOW_MMB.store(false, Ordering::Relaxed);
                     }
-                    let lmb = phys_lmb && !super::SWALLOW_LMB.load(Ordering::Relaxed);
-                    let rmb = phys_rmb && !super::SWALLOW_RMB.load(Ordering::Relaxed);
-                    let mmb = phys_mmb && !super::SWALLOW_MMB.load(Ordering::Relaxed);
+                    let sw_lmb = super::SWALLOW_LMB.load(Ordering::Relaxed);
+                    let sw_rmb = super::SWALLOW_RMB.load(Ordering::Relaxed);
+                    let sw_mmb = super::SWALLOW_MMB.load(Ordering::Relaxed);
+                    let lmb_clicks = super::GAMEPLAY_LMB_CLICKS.swap(0, Ordering::AcqRel);
+                    let rmb_clicks = super::GAMEPLAY_RMB_CLICKS.swap(0, Ordering::AcqRel);
+                    let mmb_clicks = super::GAMEPLAY_MMB_CLICKS.swap(0, Ordering::AcqRel);
+                    let now_us = super::now();
+                    let delivered_ts = super::PAD_DELIVERED_TS.load(Ordering::Relaxed);
+                    let (lmb, rmb, mmb) = {
+                        let mut clicks = super::lock(&super::GAMEPLAY_CLICKS);
+                        (
+                            clicks.lmb.step(phys_lmb, sw_lmb, lmb_clicks, now_us, delivered_ts),
+                            clicks.rmb.step(phys_rmb, sw_rmb, rmb_clicks, now_us, delivered_ts),
+                            clicks.mmb.step(phys_mmb, sw_mmb, mmb_clicks, now_us, delivered_ts),
+                        )
+                    };
                     let (buttons, left_trigger, right_trigger) =
                         super::overlay_mouse_mapping(seat, wheel_active, lmb, rmb, mmb);
 
@@ -5780,6 +5965,47 @@ mod tests {
         assert!(lx < 0.0 && ly < 0.0);
         let (lx_inv, ly_inv) = map_drag_stick_fallback(10, -20, 2.5, true);
         assert!((lx_inv + lx).abs() < 1e-6 && (ly_inv + ly).abs() < 1e-6);
+    }
+
+    #[test]
+    fn gameplay_click_latch_survives_low_fps_and_queues_rapid_clicks() {
+        let mut latch = GameplayButtonLatch::default();
+
+        // 1. Sub-poll click (`WM_LBUTTONDOWN` + release before 8 ms poll sees `phys_down`)
+        // stays held until the title reads a pad snapshot at or after `press_ts`.
+        assert!(latch.step(false, false, 1, 100_000, 90_000));
+        assert!(latch.step(false, false, 0, 108_000, 90_000));
+        assert!(latch.step(false, false, 0, 200_000, 95_000));
+        assert!(!latch.step(false, false, 0, 208_000, 100_010));
+
+        // 2. Reverse ordering race: `phys_down` rising arrives one poll before `WM_LBUTTONDOWN`
+        // must not produce a phantom queued double-shot.
+        latch.reset(false);
+        assert!(latch.step(true, false, 0, 300_000, 290_000));
+        assert!(latch.step(true, false, 1, 308_000, 300_010));
+        assert!(!latch.step(false, false, 0, 316_000, 308_000));
+        assert!(!latch.step(false, false, 0, 324_000, 316_000));
+
+        // 3. Two clicks within one slow frame emit shot 1, delivered release gap, then shot 2.
+        latch.reset(false);
+        assert!(latch.step(false, false, 2, 400_000, 390_000));
+        assert!(latch.step(false, false, 0, 480_000, 390_000));
+        // Frame reads shot 1 -> transitions to gap (false) until frame reads 0.0.
+        assert!(!latch.step(false, false, 0, 500_000, 400_010));
+        assert!(!latch.step(false, false, 0, 508_000, 400_010));
+        // Frame reads 0.0 at 500_020 -> immediately triggers shot 2!
+        assert!(latch.step(false, false, 0, 550_000, 500_020));
+        assert!(!latch.step(false, false, 0, 620_000, 550_010));
+
+        // 4. Safety timeout prevents stuck trigger if the title never polls.
+        latch.reset(false);
+        assert!(latch.step(false, false, 1, 700_000, 0));
+        assert!(!latch.step(false, false, 0, 700_000 + GAMEPLAY_CLICK_MAX_HOLD_US, 0));
+
+        // 5. Swallowed click resets immediately and emits nothing.
+        latch.reset(false);
+        assert!(!latch.step(true, true, 1, 1_100_000, 0));
+        assert!(!latch.step(false, false, 0, 1_108_000, 0));
     }
 }
 

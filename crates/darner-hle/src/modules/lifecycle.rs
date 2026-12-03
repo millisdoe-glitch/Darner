@@ -987,6 +987,7 @@ extern "system" fn window_proc(
             let active = wparam & 0xffff != wm::WA_INACTIVE as usize;
             if !active {
                 MOUSE_DRAGGING.store(false, Ordering::Relaxed);
+                super::gameinput::mnk::forget_buttons();
             }
             capture_mouse(hwnd, active);
             if active {
@@ -1008,6 +1009,7 @@ extern "system" fn window_proc(
             }
         }
         wm::WM_ACTIVATEAPP if wparam == 0 => {
+            super::gameinput::mnk::forget_buttons();
             release_drag_capture(hwnd);
             super::gameinput::on_window_unfocused(std::ptr::null_mut());
         }
